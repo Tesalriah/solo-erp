@@ -1,0 +1,46 @@
+# SOLOERP
+
+가상 의류 유통기업 니즈패션의 ERP와 매장 POS, 온라인 Shop을 통합 검증하는 프로젝트입니다. 세 시스템은 독립적으로 빌드되며 각자의 MySQL을 사용합니다.
+
+## Docker로 실행
+
+Docker Desktop의 Linux 엔진을 사용합니다. 처음 설치할 때 `.env.example`을 `.env`로 복사하고 여섯 비밀번호에 각각 다른 값을 설정합니다. 이미 로컬 `.env`가 있다면 기존 값을 사용합니다.
+
+```powershell
+docker compose config --quiet
+docker compose up -d --build --wait
+docker compose ps
+```
+
+| 시스템 | 프론트엔드 | 백엔드 상태 | MySQL 개발용 포트 |
+|---|---|---|---|
+| ERP | http://localhost:3000 | http://localhost:8080/actuator/health | 127.0.0.1:3307 |
+| POS | http://localhost:3001 | http://localhost:8081/actuator/health | 127.0.0.1:3308 |
+| Shop | http://localhost:3002 | http://localhost:8082/actuator/health | 127.0.0.1:3309 |
+
+기본 Compose에서는 MySQL 포트를 호스트에 게시하지 않습니다. 앱이 기동할 때 Flyway가 해당 시스템의 스키마를 적용합니다. 서비스와 데이터 볼륨은 `docker compose stop`으로 중지 후 보존할 수 있습니다.
+
+## IDE와 MySQL Workbench로 실행
+
+DB를 시작할 때만 개발용 포트 오버라이드를 추가합니다. Windows의 기존 MySQL 3306은 그대로 사용합니다.
+
+```powershell
+docker compose -f docker-compose.yml -f infrastructure/compose/ide-db.yml up -d --wait erp-db pos-db shop-db
+```
+
+Workbench에서 각 포트의 `erp_app`, `pos_app`, `shop_app`과 해당 `.env` 비밀번호를 사용합니다. DB 이름은 각각 `erp_db`, `pos_db`, `shop_db`입니다.
+
+백엔드는 JDK 21을 사용합니다. 실행하는 IDE 프로세스에 해당 DB 비밀번호를 `DB_PASSWORD`로 설정한 뒤 저장소 루트에서 실행합니다. 같은 백엔드를 Docker에서 동시에 실행 중이면 호스트 포트가 겹칩니다.
+
+```powershell
+.\gradlew.bat -p erp/backend bootRun
+```
+
+프론트엔드는 Node.js 24.14.0과 npm 11.9.0을 사용합니다. 예를 들어 POS는 아래처럼 실행합니다.
+
+```powershell
+npm --prefix pos/frontend ci
+npm --prefix pos/frontend run dev -- --port 3001
+```
+
+각 백엔드는 Spring Boot 4.0.10과 Gradle 9.5.1, 각 화면은 Next.js 16.4.6을 사용합니다. `SPRING_THREADS_VIRTUAL_ENABLED`로 세 백엔드의 가상 스레드를 전환할 수 있습니다.

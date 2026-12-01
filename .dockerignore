@@ -1,0 +1,11 @@
+.git
+AGENTS.md
+docs/
+**/.env
+**/.env.*
+**/backend/src/main/resources/application-secret.yaml
+**/backend/src/main/resources/application.properties
+**/.gradle
+**/build
+**/node_modules
+**/.next

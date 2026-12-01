@@ -1,0 +1,11 @@
+@import "tailwindcss";
+
+@theme {
+  --color-canvas: #f8f9fb;
+  --color-ink: #172634;
+  --color-muted: #445363;
+  --color-brand: #214e87;
+  --color-brand-soft: #e5edf9;
+  --color-outline: #d7dfe8;
+  --font-sans: system-ui, "Malgun Gothic", sans-serif;
+}

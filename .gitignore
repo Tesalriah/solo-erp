@@ -6,9 +6,16 @@
 .env
 .env.*
 !.env.example
+/*/backend/src/main/resources/application-secret.yaml
+/*/backend/src/main/resources/application.properties
+
+# Local IntelliJ settings
+.idea/
 
 # Gradle and Next.js generated files
 .gradle/
 build/
 node_modules/
 .next/
+*.tsbuildinfo
+next-env.d.ts

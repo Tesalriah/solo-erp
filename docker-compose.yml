@@ -1,0 +1,175 @@
+name: solo-erp
+
+x-backend-health: &backend-health
+  test: ["CMD", "curl", "--fail", "--silent", "http://127.0.0.1:8080/actuator/health"]
+  interval: 10s
+  timeout: 5s
+  retries: 12
+  start_period: 20s
+
+x-frontend-health: &frontend-health
+  test:
+    - CMD
+    - node
+    - -e
+    - "fetch('http://127.0.0.1:3000/').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+  interval: 10s
+  timeout: 5s
+  retries: 6
+  start_period: 10s
+
+x-mysql-health: &mysql-health
+  test:
+    - CMD-SHELL
+    - >-
+      MYSQL_PWD="$$MYSQL_PASSWORD" mysql --protocol=TCP --host=127.0.0.1
+      --user="$$MYSQL_USER" --database="$$MYSQL_DATABASE" --silent --execute="SELECT 1"
+  interval: 5s
+  timeout: 5s
+  retries: 24
+  start_period: 20s
+
+services:
+  erp-frontend:
+    build:
+      context: ./erp/frontend
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      erp-backend:
+        condition: service_healthy
+    healthcheck: *frontend-health
+    networks: [erp-app]
+
+  erp-backend:
+    build:
+      context: .
+      dockerfile: erp/backend/Dockerfile
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      SERVER_PORT: "8080"
+      DB_HOST: erp-db
+      DB_PORT: "3306"
+      DB_PASSWORD: ${ERP_DB_PASSWORD:?set ERP_DB_PASSWORD in .env}
+      SPRING_THREADS_VIRTUAL_ENABLED: ${SPRING_THREADS_VIRTUAL_ENABLED:-true}
+    depends_on:
+      erp-db:
+        condition: service_healthy
+    healthcheck: *backend-health
+    networks: [erp-app, erp-data, integration]
+
+  erp-db:
+    image: mysql:8.4
+    command: ["--default-time-zone=+00:00"]
+    environment:
+      MYSQL_DATABASE: erp_db
+      MYSQL_USER: erp_app
+      MYSQL_PASSWORD: ${ERP_DB_PASSWORD:?set ERP_DB_PASSWORD in .env}
+      MYSQL_ROOT_PASSWORD: ${ERP_MYSQL_ROOT_PASSWORD:?set ERP_MYSQL_ROOT_PASSWORD in .env}
+    volumes:
+      - erp-mysql:/var/lib/mysql
+    healthcheck: *mysql-health
+    networks: [erp-data]
+
+  pos-frontend:
+    build:
+      context: ./pos/frontend
+    ports:
+      - "127.0.0.1:3001:3000"
+    depends_on:
+      pos-backend:
+        condition: service_healthy
+    healthcheck: *frontend-health
+    networks: [pos-app]
+
+  pos-backend:
+    build:
+      context: .
+      dockerfile: pos/backend/Dockerfile
+    ports:
+      - "127.0.0.1:8081:8080"
+    environment:
+      SERVER_PORT: "8080"
+      DB_HOST: pos-db
+      DB_PORT: "3306"
+      DB_PASSWORD: ${POS_DB_PASSWORD:?set POS_DB_PASSWORD in .env}
+      SPRING_THREADS_VIRTUAL_ENABLED: ${SPRING_THREADS_VIRTUAL_ENABLED:-true}
+    depends_on:
+      pos-db:
+        condition: service_healthy
+    healthcheck: *backend-health
+    networks: [pos-app, pos-data, integration]
+
+  pos-db:
+    image: mysql:8.4
+    command: ["--default-time-zone=+00:00"]
+    environment:
+      MYSQL_DATABASE: pos_db
+      MYSQL_USER: pos_app
+      MYSQL_PASSWORD: ${POS_DB_PASSWORD:?set POS_DB_PASSWORD in .env}
+      MYSQL_ROOT_PASSWORD: ${POS_MYSQL_ROOT_PASSWORD:?set POS_MYSQL_ROOT_PASSWORD in .env}
+    volumes:
+      - pos-mysql:/var/lib/mysql
+    healthcheck: *mysql-health
+    networks: [pos-data]
+
+  shop-frontend:
+    build:
+      context: ./shop/frontend
+    ports:
+      - "127.0.0.1:3002:3000"
+    depends_on:
+      shop-backend:
+        condition: service_healthy
+    healthcheck: *frontend-health
+    networks: [shop-app]
+
+  shop-backend:
+    build:
+      context: .
+      dockerfile: shop/backend/Dockerfile
+    ports:
+      - "127.0.0.1:8082:8080"
+    environment:
+      SERVER_PORT: "8080"
+      DB_HOST: shop-db
+      DB_PORT: "3306"
+      DB_PASSWORD: ${SHOP_DB_PASSWORD:?set SHOP_DB_PASSWORD in .env}
+      SPRING_THREADS_VIRTUAL_ENABLED: ${SPRING_THREADS_VIRTUAL_ENABLED:-true}
+    depends_on:
+      shop-db:
+        condition: service_healthy
+    healthcheck: *backend-health
+    networks: [shop-app, shop-data, integration]
+
+  shop-db:
+    image: mysql:8.4
+    command: ["--default-time-zone=+00:00"]
+    environment:
+      MYSQL_DATABASE: shop_db
+      MYSQL_USER: shop_app
+      MYSQL_PASSWORD: ${SHOP_DB_PASSWORD:?set SHOP_DB_PASSWORD in .env}
+      MYSQL_ROOT_PASSWORD: ${SHOP_MYSQL_ROOT_PASSWORD:?set SHOP_MYSQL_ROOT_PASSWORD in .env}
+    volumes:
+      - shop-mysql:/var/lib/mysql
+    healthcheck: *mysql-health
+    networks: [shop-data]
+
+networks:
+  erp-app: {}
+  erp-data:
+    internal: true
+  pos-app: {}
+  pos-data:
+    internal: true
+  shop-app: {}
+  shop-data:
+    internal: true
+  integration:
+    internal: true
+
+volumes:
+  erp-mysql: {}
+  pos-mysql: {}
+  shop-mysql: {}
