@@ -11,6 +11,7 @@ import jakarta.validation.constraints.Size;
 import org.springframework.http.MediaType;
 import org.springframework.security.authentication.AuthenticationManager;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.security.web.authentication.session.SessionAuthenticationStrategy;
 import org.springframework.security.web.context.SecurityContextRepository;
@@ -52,6 +53,11 @@ public class StaffSessionController {
         SecurityContextHolder.setContext(context);
         contexts.saveContext(context, request, response);
         return ((StaffPrincipal) authenticated.getPrincipal()).session();
+    }
+
+    @GetMapping("/session")
+    StaffSession session(@AuthenticationPrincipal StaffPrincipal staff) {
+        return staff.session();
     }
 
     record CsrfResponse(String token) {
