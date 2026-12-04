@@ -45,11 +45,13 @@ public class StaffSessionController {
         this.logout = logout;
     }
 
+    // 로그인 전과 로그인 성공 후에 사용할 CSRF 토큰을 반환한다.
     @GetMapping("/csrf")
     CsrfResponse csrf(CsrfToken token) {
         return new CsrfResponse(token.getToken());
     }
 
+    // 직원 계정을 인증하고 세션 ID를 교체한다. 기존 CSRF 토큰은 이때 무효화된다.
     @PostMapping(path = "/sessions", consumes = MediaType.APPLICATION_JSON_VALUE)
     StaffSession login(@Valid @RequestBody LoginRequest login, HttpServletRequest request,
                        HttpServletResponse response) {
@@ -63,11 +65,13 @@ public class StaffSessionController {
         return ((StaffPrincipal) authenticated.getPrincipal()).session();
     }
 
+    // 현재 세션에 저장된 직원 정보와 역할, 소속 장소를 반환한다.
     @GetMapping("/session")
     StaffSession session(@AuthenticationPrincipal StaffPrincipal staff) {
         return staff.session();
     }
 
+    // 인증 세션을 무효화하고 ERP 세션 쿠키를 만료시킨다.
     @DeleteMapping("/session")
     @ResponseStatus(HttpStatus.NO_CONTENT)
     void logout(HttpServletRequest request, HttpServletResponse response, Authentication authentication) {

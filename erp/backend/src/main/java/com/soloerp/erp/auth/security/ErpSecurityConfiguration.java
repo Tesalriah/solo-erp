@@ -60,6 +60,7 @@ public class ErpSecurityConfiguration {
                         .requestMatchers(HttpMethod.GET, "/api/v1/auth/csrf", "/actuator", "/actuator/health",
                                 "/swagger-ui.html", "/swagger-ui/**", "/v3/api-docs", "/v3/api-docs/**",
                                 "/v3/api-docs.yaml").permitAll()
+                        // 세션 없이 로그인할 수 있지만 CSRF 필터의 검증은 적용된다.
                         .requestMatchers(HttpMethod.POST, "/api/v1/auth/sessions").permitAll()
                         .requestMatchers("/api/v1/**").authenticated()
                         .anyRequest().denyAll())
@@ -87,6 +88,7 @@ public class ErpSecurityConfiguration {
 
     @Bean
     SessionAuthenticationStrategy staffSessionAuthentication(CsrfTokenRepository csrfTokens) {
+        // 로그인 전 세션 ID의 재사용을 막고, 이전 CSRF 토큰도 무효화한다.
         return new CompositeSessionAuthenticationStrategy(List.of(
                 new ChangeSessionIdAuthenticationStrategy(),
                 new CsrfAuthenticationStrategy(csrfTokens)));
@@ -111,7 +113,7 @@ public class ErpSecurityConfiguration {
 
         @Override
         public CsrfToken generateToken(HttpServletRequest request) {
-            // The masked form is 64 Base64URL characters and needs no padding.
+            // 마스킹한 토큰은 패딩 없이 Base64URL 문자 64개로 표현된다.
             var bytes = new byte[18];
             random.nextBytes(bytes);
             var token = Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);

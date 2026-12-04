@@ -17,6 +17,7 @@ public class StaffAccountRepository {
     }
 
     public Optional<Account> findByLoginId(String loginId) {
+        // 역할이나 활성 소속 장소가 없는 직원 계정도 조회할 수 있도록 LEFT JOIN을 사용한다.
         var rows = jdbc.sql("""
                 SELECT e.id, e.name, a.login_id, a.password_hash,
                        a.active, e.employment_status, l.code AS location_code,
@@ -39,6 +40,7 @@ public class StaffAccountRepository {
                         rs.getString("location_code"), rs.getString("role_code"), rs.getString("permission_code")))
                 .list();
 
+        // 역할·권한 조인으로 여러 행이 생기므로 첫 행의 계정 정보와 중복을 제거한 권한 목록을 합친다.
         return rows.stream().findFirst().map(row -> {
             var roles = rows.stream().map(AccountRow::role).filter(Objects::nonNull).distinct().toList();
             var permissions = rows.stream().map(AccountRow::permission).filter(Objects::nonNull).distinct().toList();
