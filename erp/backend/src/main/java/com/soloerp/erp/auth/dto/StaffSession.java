@@ -1,4 +1,4 @@
-package com.soloerp.erp.auth;
+package com.soloerp.erp.auth.dto;
 
 import java.io.Serializable;
 import java.util.List;

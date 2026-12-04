@@ -1,9 +1,10 @@
-package com.soloerp.erp.auth;
+package com.soloerp.erp.auth.security;
 
 import java.security.SecureRandom;
 import java.util.Base64;
 import java.util.List;
 
+import com.soloerp.erp.auth.repository.StaffAccountRepository;
 import com.soloerp.erp.web.ApiErrors;
 
 import jakarta.servlet.DispatcherType;
@@ -66,7 +67,7 @@ public class ErpSecurityConfiguration {
     }
 
     @Bean
-    AuthenticationManager staffAuthenticationManager(StaffAccounts accounts, PasswordEncoder passwords) {
+    AuthenticationManager staffAuthenticationManager(StaffAccountRepository accounts, PasswordEncoder passwords) {
         var provider = new DaoAuthenticationProvider(loginId -> accounts.findByLoginId(loginId)
                 .map(StaffPrincipal::new)
                 .orElseThrow(() -> new UsernameNotFoundException("Staff account not found")));

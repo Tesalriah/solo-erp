@@ -1,4 +1,4 @@
-package com.soloerp.erp.auth;
+package com.soloerp.erp.auth.repository;
 
 import java.util.List;
 import java.util.Objects;
@@ -8,15 +8,15 @@ import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Repository;
 
 @Repository
-class StaffAccounts {
+public class StaffAccountRepository {
 
     private final JdbcClient jdbc;
 
-    StaffAccounts(JdbcClient jdbc) {
+    StaffAccountRepository(JdbcClient jdbc) {
         this.jdbc = jdbc;
     }
 
-    Optional<Account> findByLoginId(String loginId) {
+    public Optional<Account> findByLoginId(String loginId) {
         var rows = jdbc.sql("""
                 SELECT e.id, e.name, a.login_id, a.password_hash,
                        a.active, e.employment_status, l.code AS location_code,
@@ -43,13 +43,13 @@ class StaffAccounts {
             var roles = rows.stream().map(AccountRow::role).filter(Objects::nonNull).distinct().toList();
             var permissions = rows.stream().map(AccountRow::permission).filter(Objects::nonNull).distinct().toList();
             var locations = Optional.ofNullable(row.location()).stream().toList();
-            var session = new StaffSession(Long.toString(row.employeeId()), row.name(), roles, locations);
-            return new Account(row.loginId(), row.passwordHash(), row.enabled(), session, permissions);
+            return new Account(row.loginId(), row.passwordHash(), row.enabled(), row.employeeId(), row.name(),
+                    roles, locations, permissions);
         });
     }
 
-    record Account(String loginId, String passwordHash, boolean enabled, StaffSession session,
-                   List<String> permissions) {
+    public record Account(String loginId, String passwordHash, boolean enabled, long employeeId, String displayName,
+                          List<String> roles, List<String> locationCodes, List<String> permissions) {
     }
 
     private record AccountRow(long employeeId, String name, String loginId, String passwordHash,

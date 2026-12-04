@@ -1,12 +1,13 @@
-package com.soloerp.erp.auth;
+package com.soloerp.erp.auth.controller;
 
-import com.fasterxml.jackson.annotation.JsonProperty;
+import com.soloerp.erp.auth.dto.CsrfResponse;
+import com.soloerp.erp.auth.dto.LoginRequest;
+import com.soloerp.erp.auth.dto.StaffSession;
+import com.soloerp.erp.auth.security.StaffPrincipal;
 
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import jakarta.validation.Valid;
-import jakarta.validation.constraints.NotEmpty;
-import jakarta.validation.constraints.Size;
 
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
@@ -71,17 +72,5 @@ public class StaffSessionController {
     @ResponseStatus(HttpStatus.NO_CONTENT)
     void logout(HttpServletRequest request, HttpServletResponse response, Authentication authentication) {
         logout.logout(request, response, authentication);
-    }
-
-    record CsrfResponse(String token) {
-    }
-
-    record LoginRequest(@NotEmpty @Size(max = 160) String loginId,
-                        @NotEmpty @Size(max = 128) @JsonProperty(access = JsonProperty.Access.WRITE_ONLY)
-                        String password) {
-        @Override
-        public String toString() {
-            return "LoginRequest[credentials omitted]";
-        }
     }
 }
