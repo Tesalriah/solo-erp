@@ -1,6 +1,9 @@
 spring:
   application:
     name: erp
+  jackson:
+    deserialization:
+      fail-on-unknown-properties: true
   threads:
     virtual:
       enabled: ${SPRING_THREADS_VIRTUAL_ENABLED:true}
@@ -17,6 +20,14 @@ spring:
 
 server:
   port: ${SERVER_PORT:8080}
+  servlet:
+    session:
+      tracking-modes: cookie
+      cookie:
+        name: SOLOERP_ERP_SESSION
+        http-only: true
+        same-site: lax
+        secure: ${ERP_SESSION_COOKIE_SECURE:false}
 
 management:
   endpoints:
