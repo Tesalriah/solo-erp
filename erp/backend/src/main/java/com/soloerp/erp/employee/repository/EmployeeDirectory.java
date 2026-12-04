@@ -3,8 +3,10 @@ package com.soloerp.erp.employee.repository;
 import java.util.Optional;
 
 import com.soloerp.erp.employee.entity.Employee;
+import com.soloerp.erp.employee.entity.EmployeeLoginAccount;
 
 import jakarta.persistence.EntityManager;
+import jakarta.persistence.LockModeType;
 
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Repository;
@@ -22,6 +24,15 @@ public class EmployeeDirectory {
     public Employee addEmployee(Employee employee) {
         entities.persist(employee);
         return employee;
+    }
+
+    // 같은 사원에 대한 계정 발급을 트랜잭션 안에서 직렬화한다.
+    public Optional<Employee> lockEmployee(long id) {
+        return Optional.ofNullable(entities.find(Employee.class, id, LockModeType.PESSIMISTIC_WRITE));
+    }
+
+    public void addAccount(EmployeeLoginAccount account) {
+        entities.persist(account);
     }
 
     public Optional<Long> department(long id) {
@@ -53,6 +64,11 @@ public class EmployeeDirectory {
     public boolean hasEmployeeCode(String code) {
         return jdbc.sql("SELECT COUNT(*) FROM employee WHERE code = :code")
                 .param("code", code).query(Long.class).single() > 0;
+    }
+
+    public boolean hasAccount(long employeeId, String loginId) {
+        return jdbc.sql("SELECT COUNT(*) FROM user_account WHERE employee_id = :employeeId OR login_id = :loginId")
+                .param("employeeId", employeeId).param("loginId", loginId).query(Long.class).single() > 0;
     }
 
     public void audit(String actorType, String actor, String operation, long target, String traceId) {

@@ -2,14 +2,18 @@ package com.soloerp.erp.employee.service;
 
 import java.util.List;
 
+import com.soloerp.erp.employee.dto.AccountCreate;
+import com.soloerp.erp.employee.dto.AccountResponse;
 import com.soloerp.erp.employee.dto.EmployeeCreate;
 import com.soloerp.erp.employee.dto.EmployeeResponse;
 import com.soloerp.erp.employee.entity.Employee;
+import com.soloerp.erp.employee.entity.EmployeeLoginAccount;
 import com.soloerp.erp.employee.repository.EmployeeDirectory;
 import com.soloerp.erp.web.ApiProblem;
 
 import org.springframework.http.HttpStatus;
 import org.springframework.security.access.AccessDeniedException;
+import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -18,9 +22,11 @@ public class EmployeeAdministration {
     public static final String ADMIN_ROLE = "HQ_ADMIN";
 
     private final EmployeeDirectory directory;
+    private final PasswordEncoder passwords;
 
-    EmployeeAdministration(EmployeeDirectory directory) {
+    EmployeeAdministration(EmployeeDirectory directory, PasswordEncoder passwords) {
         this.directory = directory;
+        this.passwords = passwords;
     }
 
     @Transactional
@@ -38,11 +44,29 @@ public class EmployeeAdministration {
         return response(employee, List.of());
     }
 
+    @Transactional
+    public AccountResponse issueAccount(String id, AccountCreate input, String actor, String traceId) {
+        requireCurrentAdmin(actor);
+        var employee = requireEmployee(id);
+        if (directory.hasAccount(employee.id(), input.loginId())) {
+            throw duplicate("이미 발급된 사원 계정이거나 사용 중인 로그인 아이디입니다.");
+        }
+        directory.addAccount(new EmployeeLoginAccount(employee.id(), input.loginId(), passwords.encode(input.password())));
+        // 감사 이력에는 요청자와 대상 사원 ID만 기록한다.
+        directory.audit("EMPLOYEE", actor, "EMPLOYEE_ACCOUNT_CREATE", employee.id(), traceId);
+        return new AccountResponse(idOf(employee.id()), input.loginId(), true);
+    }
+
     private void requireCurrentAdmin(String actor) {
         // 이미 로그인한 사용자의 역할이 회수된 경우에도 관리자 요청을 차단한다.
         if (!directory.hasActiveAdministrator(internalId(actor), ADMIN_ROLE)) {
             throw new AccessDeniedException("본사 관리자 권한이 필요합니다.");
         }
+    }
+
+    private Employee requireEmployee(String id) {
+        return directory.lockEmployee(internalId(id))
+                .orElseThrow(() -> new ApiProblem(HttpStatus.NOT_FOUND, "NOT_FOUND", "사원을 찾을 수 없습니다."));
     }
 
     private EmployeeResponse response(Employee employee, List<Long> roleIds) {

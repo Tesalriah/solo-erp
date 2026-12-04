@@ -1,6 +1,8 @@
 package com.soloerp.erp.employee.controller;
 
 import com.soloerp.erp.auth.security.StaffPrincipal;
+import com.soloerp.erp.employee.dto.AccountCreate;
+import com.soloerp.erp.employee.dto.AccountResponse;
 import com.soloerp.erp.employee.dto.EmployeeCreate;
 import com.soloerp.erp.employee.dto.EmployeeResponse;
 import com.soloerp.erp.employee.service.EmployeeAdministration;
@@ -13,6 +15,7 @@ import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
+import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
@@ -36,6 +39,14 @@ public class EmployeeAdminController {
     public EmployeeResponse create(@Valid @RequestBody EmployeeCreate input, @AuthenticationPrincipal StaffPrincipal staff,
                                    HttpServletResponse response) {
         return employees.create(input, staff.session().employeeId(), response.getHeader(TraceIdFilter.TRACE_HEADER));
+    }
+
+    // 사원에게 ERP 로그인 계정을 발급한다. 응답에는 계정 상태만 포함한다.
+    @PostMapping("/{id}/account")
+    @ResponseStatus(HttpStatus.CREATED)
+    public AccountResponse issueAccount(@PathVariable String id, @Valid @RequestBody AccountCreate input,
+                                        @AuthenticationPrincipal StaffPrincipal staff, HttpServletResponse response) {
+        return employees.issueAccount(id, input, staff.session().employeeId(), response.getHeader(TraceIdFilter.TRACE_HEADER));
     }
 
 
