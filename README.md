@@ -44,3 +44,11 @@ npm --prefix pos/frontend run dev -- --port 3001
 ```
 
 각 백엔드는 Spring Boot 4.0.10과 Gradle 9.5.1, 각 화면은 Next.js 16.4.6을 사용합니다. `SPRING_THREADS_VIRTUAL_ENABLED`로 세 백엔드의 가상 스레드를 전환할 수 있습니다.
+
+## 로컬 ERP 최초 관리자 준비
+
+사원과 계정을 등록하려면 개발용 ERP MySQL에 본사 관리자가 필요합니다. 개발 DB 연결과 기존 DB 비밀번호 설정을 확인한 뒤, IntelliJ 실행 구성의 **Active profiles**에 `local-employee-bootstrap`을 한 번 추가합니다. 기존 비밀 설정에 필요한 `secret` 프로필은 함께 유지합니다.
+
+같은 실행 구성에서 `ERP_BOOTSTRAP_LOGIN_ID`와 `ERP_BOOTSTRAP_PASSWORD` 환경 변수에 원하는 아이디와 비밀번호를 입력하고 ERP를 실행합니다. 최초 실행은 `HQ_ADMIN` 역할과 관리자 계정을 준비합니다. 이미 해당 역할이 사원에게 배정돼 있으면 기존 계정을 사용합니다. 발급 후 실행 구성에서 초기화 프로필과 두 환경 변수를 제거한 뒤 평소처럼 실행합니다.
+
+최초 관리자로 로그인한 뒤 CSRF 토큰을 다시 받고 `POST /api/v1/admin/employees`로 사원을 등록합니다. 응답의 사원 ID로 `POST /api/v1/admin/employees/{id}/account`에서 계정을 발급하고 `PUT /api/v1/admin/employees/{id}/roles`에서 기존 역할을 지정합니다.

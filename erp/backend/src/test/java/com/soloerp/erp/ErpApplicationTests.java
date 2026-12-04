@@ -8,18 +8,25 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
+import com.soloerp.erp.employee.service.EmployeeAdministration;
+
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.context.annotation.Import;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -34,9 +41,13 @@ import tools.jackson.databind.ObjectMapper;
 import static org.assertj.core.api.Assertions.assertThat;
 
 @Testcontainers
+@ExtendWith(OutputCaptureExtension.class)
+@ActiveProfiles("local-employee-bootstrap")
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 @Import(ErpApplicationTests.PermissionProbe.class)
 class ErpApplicationTests {
+    private static final String ADMIN_PATH = "/api/v1/admin/employees";
+    private static final String ADMIN_LOGIN = "initial-erp-admin";
     private static final String SESSION_COOKIE = "SOLOERP_ERP_SESSION";
     private static final String SESSION_PATH = "/api/v1/auth/session";
     private static final String PERMISSION_PATH = "/api/v1/test/staff-access";
@@ -52,12 +63,20 @@ class ErpApplicationTests {
     @Autowired
     ObjectMapper json;
 
+    @Autowired
+    JdbcClient jdbc;
+
+    @Autowired
+    EmployeeAdministration employeeAdministration;
+
     // 테스트 데이터는 Flyway로 초기화한 전용 MySQL 컨테이너에만 저장한다.
     @DynamicPropertySource
     static void datasource(DynamicPropertyRegistry registry) {
         registry.add("spring.datasource.url", mysql::getJdbcUrl);
         registry.add("spring.datasource.username", mysql::getUsername);
         registry.add("spring.datasource.password", mysql::getPassword);
+        registry.add("ERP_BOOTSTRAP_LOGIN_ID", () -> ADMIN_LOGIN);
+        registry.add("ERP_BOOTSTRAP_PASSWORD", () -> PASSWORD);
         // 임의 포트의 HTTP 서버에서 세션 쿠키를 주고받도록 Secure 옵션을 끈다.
         registry.add("server.servlet.session.cookie.secure", () -> false);
     }
@@ -65,6 +84,7 @@ class ErpApplicationTests {
     @BeforeAll
     static void createStaff(@Autowired JdbcClient jdbc, @Autowired PasswordEncoder passwords) {
         jdbc.sql("INSERT INTO location (id, code, name, type) VALUES (10, 'HQ', '본사', 'OFFICE')").update();
+        jdbc.sql("INSERT INTO department (id, code, name) VALUES (20, 'HR', '인사')").update();
         jdbc.sql("""
                 INSERT INTO employee (id, code, name, employment_status, location_id) VALUES
                     (101, 'EMP-1', '본사 담당자', 'ACTIVE', 10),
@@ -173,6 +193,140 @@ class ErpApplicationTests {
             assertThat(login(intern, csrf(intern), "hq-intern", PASSWORD).statusCode()).isEqualTo(200);
             assertError(intern.send("GET", PERMISSION_PATH, null, null), 403, "FORBIDDEN");
         }
+    }
+
+    // 최초 관리자 발급부터 새 사원 로그인까지 검증하고, 저장한 해시와 감사 이력을 확인한다.
+    @Test
+    void adminRegistersEmployeeIssuesAccountAndAssignsRole(CapturedOutput output) throws Exception {
+        try (var admin = new Browser(); var staff = new Browser()) {
+            var token = loginAdmin(admin);
+            var employee = register(admin, token, "NEW-EMP-1");
+            var id = employee.path("id").asText();
+            assertThat(employee.path("departmentId").asText()).isEqualTo("20");
+            assertThat(employee.path("locationId").asText()).isEqualTo("HQ");
+            assertThat(employee.path("employmentStatus").asText()).isEqualTo("ACTIVE");
+            assertThat(employee.path("roleIds").size()).isZero();
+
+            var issuedPassword = UUID.randomUUID().toString();
+            var account = write(admin, "POST", ADMIN_PATH + "/" + id + "/account", token,
+                    Map.of("loginId", "new-employee", "password", issuedPassword));
+            assertThat(account.statusCode()).isEqualTo(201);
+            assertThat(body(account).path("employeeId").asText()).isEqualTo(id);
+            assertThat(account.body()).doesNotContain("password", issuedPassword);
+            assertThat(jdbc.sql("SELECT password_hash FROM user_account WHERE login_id = 'new-employee'")
+                    .query(String.class).single()).isNotEmpty().isNotEqualTo(issuedPassword);
+
+            var roles = write(admin, "PUT", ADMIN_PATH + "/" + id + "/roles", token, Map.of("roleIds", List.of("12")));
+            assertThat(roles.statusCode()).isEqualTo(200);
+            assertThat(body(roles).path("roleIds").get(0).asText()).isEqualTo("12");
+
+            assertThat(login(staff, csrf(staff), "new-employee", issuedPassword).statusCode()).isEqualTo(200);
+            var session = body(staff.send("GET", SESSION_PATH, null, null));
+            assertThat(session.path("employeeId").asText()).isEqualTo(id);
+            assertThat(session.path("roles").get(0).asText()).isEqualTo("STAFF_READ");
+            assertThat(session.path("locationIds").get(0).asText()).isEqualTo("HQ");
+
+            // 감사 레코드에는 응답 추적 ID와 대상만 남기고 자격증명은 남기지 않는다.
+            assertThat(output.getAll()).doesNotContain(issuedPassword);
+            var operations = jdbc.sql("SELECT operation FROM audit_log WHERE target_identifier = :id")
+                    .param("id", id).query(String.class).list();
+            assertThat(operations).containsExactlyInAnyOrder(
+                    "EMPLOYEE_CREATE", "EMPLOYEE_ACCOUNT_CREATE", "EMPLOYEE_ROLES_SET");
+            assertThat(jdbc.sql("SELECT trace_id FROM audit_log WHERE target_identifier = :id AND operation = 'EMPLOYEE_ACCOUNT_CREATE'")
+                    .param("id", id).query(String.class).single())
+                    .isEqualTo(account.headers().firstValue("X-Trace-Id").orElseThrow());
+        }
+    }
+
+    // 중복 사번·계정과 잘못된 역할 변경을 거절하고, 기존 역할이 유지되는지 확인한다.
+    @Test
+    void rejectsDuplicatesAndDoesNotOverwriteRolesOnInvalidRequests() throws Exception {
+        try (var admin = new Browser()) {
+            var token = loginAdmin(admin);
+            var id = register(admin, token, "DUP-EMP-1").path("id").asText();
+            assertError(write(admin, "POST", ADMIN_PATH, token, Map.of("employeeCode", "DUP-EMP-1", "name", "중복")),
+                    409, "DUPLICATE_RESOURCE");
+            var path = ADMIN_PATH + "/" + id;
+            assertError(write(admin, "POST", path + "/account", token, Map.of("loginId", "staff", "password", PASSWORD)),
+                    409, "DUPLICATE_RESOURCE");
+            assertThat(write(admin, "POST", path + "/account", token,
+                    Map.of("loginId", "first-employee-account", "password", PASSWORD)).statusCode()).isEqualTo(201);
+            assertError(write(admin, "POST", path + "/account", token,
+                    Map.of("loginId", "second-employee-account", "password", PASSWORD)), 409, "DUPLICATE_RESOURCE");
+            assertThat(write(admin, "PUT", path + "/roles", token, Map.of("roleIds", List.of("12"))).statusCode()).isEqualTo(200);
+            assertError(write(admin, "PUT", path + "/roles", token, Map.of("roleIds", List.of("12", "12"))),
+                    400, "VALIDATION_FAILED");
+            assertError(write(admin, "PUT", path + "/roles", token, Map.of("roleIds", List.of("999999"))),
+                    404, "NOT_FOUND");
+            assertThat(jdbc.sql("SELECT role_id FROM employee_role WHERE employee_id = :id")
+                    .param("id", Long.parseLong(id)).query(Long.class).list()).containsExactly(12L);
+        }
+    }
+
+    // 일반 직원이 올바른 CSRF 토큰을 보내도 세 가지 관리자 변경 요청은 모두 거절된다.
+    @Test
+    void deniesStaffWithoutAdministratorRole() throws Exception {
+        try (var staff = new Browser()) {
+            assertThat(login(staff, csrf(staff), "staff", PASSWORD).statusCode()).isEqualTo(200);
+            var token = csrf(staff);
+            assertError(write(staff, "POST", ADMIN_PATH, token, Map.of("employeeCode", "DENIED", "name", "권한 확인")),
+                    403, "FORBIDDEN");
+            assertError(write(staff, "POST", ADMIN_PATH + "/101/account", token,
+                    Map.of("loginId", "deny-account", "password", PASSWORD)), 403, "FORBIDDEN");
+            assertError(write(staff, "PUT", ADMIN_PATH + "/101/roles", token, Map.of("roleIds", List.of("12"))),
+                    403, "FORBIDDEN");
+        }
+    }
+
+    // 관리자 역할을 회수하면 기존 로그인 세션에도 즉시 접근 제한이 적용된다.
+    @Test
+    void revokedAdministratorCannotKeepUsingAnExistingSession() throws Exception {
+        try (var admin = new Browser(); var delegated = new Browser()) {
+            var token = loginAdmin(admin);
+            var id = register(admin, token, "DELEGATED-ADMIN").path("id").asText();
+            var employeePath = ADMIN_PATH + "/" + id;
+            assertThat(write(admin, "POST", employeePath + "/account", token,
+                    Map.of("loginId", "delegated-admin", "password", PASSWORD)).statusCode()).isEqualTo(201);
+            var adminRoleId = jdbc.sql("SELECT id FROM `role` WHERE code = 'HQ_ADMIN'").query(Long.class).single();
+            assertThat(write(admin, "PUT", employeePath + "/roles", token,
+                    Map.of("roleIds", List.of(adminRoleId.toString()))).statusCode()).isEqualTo(200);
+            assertThat(login(delegated, csrf(delegated), "delegated-admin", PASSWORD).statusCode()).isEqualTo(200);
+            var delegatedToken = csrf(delegated);
+            var staffData = Map.of("employeeCode", "REVOKED-DENIAL", "name", "권한 회수 확인");
+
+            assertThat(write(admin, "PUT", employeePath + "/roles", token, Map.of("roleIds", List.of())).statusCode())
+                    .isEqualTo(200);
+            assertError(write(delegated, "POST", ADMIN_PATH, delegatedToken, staffData), 403, "FORBIDDEN");
+            assertThat(jdbc.sql("SELECT COUNT(*) FROM employee WHERE code = 'REVOKED-DENIAL'")
+                    .query(Long.class).single()).isZero();
+        }
+    }
+
+    // 최초 관리자 초기화를 반복해도 새 계정을 만들거나 기존 계정을 덮어쓰지 않는다.
+    @Test
+    void preparingTheInitialAdministratorAgainDoesNotIssueAnotherAccount() {
+        employeeAdministration.prepareInitialAdmin("unneeded-admin", PASSWORD);
+        assertThat(jdbc.sql("SELECT COUNT(*) FROM user_account WHERE login_id = 'unneeded-admin'")
+                .query(Long.class).single()).isZero();
+        assertThat(jdbc.sql("SELECT COUNT(*) FROM audit_log WHERE operation = 'INITIAL_ADMIN_CREATE'")
+                .query(Long.class).single()).isEqualTo(1L);
+    }
+
+    private String loginAdmin(Browser browser) throws Exception {
+        assertThat(login(browser, csrf(browser), ADMIN_LOGIN, PASSWORD).statusCode()).isEqualTo(200);
+        return csrf(browser);
+    }
+
+    private JsonNode register(Browser admin, String token, String employeeCode) throws Exception {
+        var result = write(admin, "POST", ADMIN_PATH, token,
+                Map.of("employeeCode", employeeCode, "name", "테스트 직원", "departmentId", "20", "locationId", "HQ"));
+        assertThat(result.statusCode()).isEqualTo(201);
+        return body(result);
+    }
+
+    private HttpResponse<String> write(Browser browser, String verb, String path, String token, Map<String, ?> fields)
+            throws Exception {
+        return browser.send(verb, path, token, json.writeValueAsString(fields));
     }
 
     private HttpResponse<String> replaySession(HttpClient client, String sessionId) throws Exception {

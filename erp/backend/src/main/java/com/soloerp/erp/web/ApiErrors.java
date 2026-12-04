@@ -1,6 +1,7 @@
 package com.soloerp.erp.web;
 
 import java.io.IOException;
+import java.sql.SQLException;
 import java.util.List;
 
 import com.fasterxml.jackson.annotation.JsonInclude;
@@ -8,6 +9,7 @@ import com.fasterxml.jackson.annotation.JsonInclude;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
@@ -61,6 +63,22 @@ public class ApiErrors implements AuthenticationEntryPoint, AccessDeniedHandler 
             return failure(response, HttpStatus.FORBIDDEN, "CSRF_INVALID", "CSRF 토큰을 다시 조회해 주세요.", List.of());
         }
         return failure(response, HttpStatus.FORBIDDEN, "FORBIDDEN", "접근 권한이 없습니다.", List.of());
+    }
+
+    @ExceptionHandler(ApiProblem.class)
+    ResponseEntity<ErrorBody> businessFailure(ApiProblem error, HttpServletResponse response) {
+        return failure(response, error.status(), error.code(), error.getMessage(), List.of());
+    }
+
+    @ExceptionHandler(DataIntegrityViolationException.class)
+    ResponseEntity<ErrorBody> databaseConstraint(DataIntegrityViolationException error, HttpServletResponse response) {
+        // 동시 요청이 유일성 사전 검사를 통과해도 DB의 중복 키 오류를 같은 계약으로 반환한다.
+        for (Throwable cause = error; cause != null; cause = cause.getCause()) {
+            if (cause instanceof SQLException sql && sql.getErrorCode() == 1062) {
+                return failure(response, HttpStatus.CONFLICT, "DUPLICATE_RESOURCE", "이미 등록된 값입니다.", List.of());
+            }
+        }
+        return failure(response, HttpStatus.INTERNAL_SERVER_ERROR, "INTERNAL_ERROR", "변경을 처리할 수 없습니다.", List.of());
     }
 
     @ExceptionHandler(MethodArgumentNotValidException.class)
