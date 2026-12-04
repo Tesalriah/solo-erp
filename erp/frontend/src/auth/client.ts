@@ -44,6 +44,17 @@ export async function signIn(loginId: string, password: string) {
   });
 }
 
+export async function signOut() {
+  try {
+    // 로그인으로 기존 토큰이 폐기되므로 로그아웃에는 현재 세션의 토큰을 새로 받는다.
+    await authRequest("session", {
+      method: "DELETE",
+      headers: { "X-CSRF-Token": await csrfToken() },
+    });
+  } catch (error) {
+    if (!(error instanceof AuthRequestError && error.status === 401)) throw error;
+  }
+}
 
 export function signInError(error: unknown) {
   if (error instanceof AuthRequestError) {

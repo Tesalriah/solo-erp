@@ -1,6 +1,7 @@
 import { redirect } from "next/navigation";
 
 import { CONNECTION_ERROR } from "../auth/client";
+import { LogoutButton } from "../auth/logout-button";
 import { loadStaffSession } from "../auth/server";
 
 const areas = [
@@ -32,6 +33,7 @@ export default async function Home() {
           <h1 className="text-[26px] leading-[1.3] font-bold">ERP 운영</h1>
           <p className="mt-1 text-sm text-muted">{staff.displayName} 님</p>
         </div>
+        <LogoutButton />
       </div>
       <dl className="mt-6 grid gap-4 rounded-[9px] border border-outline bg-white p-5 text-sm sm:grid-cols-2">
         <div>
