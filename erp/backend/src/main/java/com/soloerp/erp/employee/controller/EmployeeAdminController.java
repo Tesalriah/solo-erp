@@ -5,6 +5,7 @@ import com.soloerp.erp.employee.dto.AccountCreate;
 import com.soloerp.erp.employee.dto.AccountResponse;
 import com.soloerp.erp.employee.dto.EmployeeCreate;
 import com.soloerp.erp.employee.dto.EmployeeResponse;
+import com.soloerp.erp.employee.dto.RoleAssignment;
 import com.soloerp.erp.employee.service.EmployeeAdministration;
 import com.soloerp.erp.web.TraceIdFilter;
 
@@ -17,6 +18,7 @@ import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.ResponseStatus;
@@ -49,5 +51,10 @@ public class EmployeeAdminController {
         return employees.issueAccount(id, input, staff.session().employeeId(), response.getHeader(TraceIdFilter.TRACE_HEADER));
     }
 
-
+    // 사원의 역할 전체를 요청 목록으로 교체한다.
+    @PutMapping("/{id}/roles")
+    public EmployeeResponse assignRoles(@PathVariable String id, @Valid @RequestBody RoleAssignment input,
+                                        @AuthenticationPrincipal StaffPrincipal staff, HttpServletResponse response) {
+        return employees.assignRoles(id, input, staff.session().employeeId(), response.getHeader(TraceIdFilter.TRACE_HEADER));
+    }
 }

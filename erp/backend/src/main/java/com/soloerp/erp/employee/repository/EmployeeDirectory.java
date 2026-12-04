@@ -1,5 +1,6 @@
 package com.soloerp.erp.employee.repository;
 
+import java.util.List;
 import java.util.Optional;
 
 import com.soloerp.erp.employee.entity.Employee;
@@ -26,7 +27,7 @@ public class EmployeeDirectory {
         return employee;
     }
 
-    // 같은 사원에 대한 계정 발급을 트랜잭션 안에서 직렬화한다.
+    // 같은 사원에 대한 계정 발급과 역할 변경을 트랜잭션 안에서 직렬화한다.
     public Optional<Employee> lockEmployee(long id) {
         return Optional.ofNullable(entities.find(Employee.class, id, LockModeType.PESSIMISTIC_WRITE));
     }
@@ -69,6 +70,23 @@ public class EmployeeDirectory {
     public boolean hasAccount(long employeeId, String loginId) {
         return jdbc.sql("SELECT COUNT(*) FROM user_account WHERE employee_id = :employeeId OR login_id = :loginId")
                 .param("employeeId", employeeId).param("loginId", loginId).query(Long.class).single() > 0;
+    }
+
+    public List<Long> findRoleIds(List<Long> ids) {
+        if (ids.isEmpty()) {
+            return List.of();
+        }
+        return jdbc.sql("SELECT id FROM `role` WHERE id IN (:ids)")
+                .param("ids", ids).query(Long.class).list();
+    }
+
+    // 사원 행을 잠근 뒤 교체하므로 중간 상태가 커밋되거나 두 요청의 목록이 섞이지 않는다.
+    public void replaceRoles(long employeeId, List<Long> roles) {
+        jdbc.sql("DELETE FROM employee_role WHERE employee_id = :employeeId").param("employeeId", employeeId).update();
+        for (var roleId : roles) {
+            jdbc.sql("INSERT INTO employee_role (employee_id, role_id) VALUES (:employeeId, :roleId)")
+                    .param("employeeId", employeeId).param("roleId", roleId).update();
+        }
     }
 
     public void audit(String actorType, String actor, String operation, long target, String traceId) {

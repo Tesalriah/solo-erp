@@ -6,6 +6,7 @@ import com.soloerp.erp.employee.dto.AccountCreate;
 import com.soloerp.erp.employee.dto.AccountResponse;
 import com.soloerp.erp.employee.dto.EmployeeCreate;
 import com.soloerp.erp.employee.dto.EmployeeResponse;
+import com.soloerp.erp.employee.dto.RoleAssignment;
 import com.soloerp.erp.employee.entity.Employee;
 import com.soloerp.erp.employee.entity.EmployeeLoginAccount;
 import com.soloerp.erp.employee.repository.EmployeeDirectory;
@@ -55,6 +56,22 @@ public class EmployeeAdministration {
         // 감사 이력에는 요청자와 대상 사원 ID만 기록한다.
         directory.audit("EMPLOYEE", actor, "EMPLOYEE_ACCOUNT_CREATE", employee.id(), traceId);
         return new AccountResponse(idOf(employee.id()), input.loginId(), true);
+    }
+
+    @Transactional
+    public EmployeeResponse assignRoles(String id, RoleAssignment input, String actor, String traceId) {
+        requireCurrentAdmin(actor);
+        var employee = requireEmployee(id);
+        var roleIds = input.roleIds().stream().map(EmployeeAdministration::internalId).toList();
+        if (roleIds.stream().distinct().count() != roleIds.size()) {
+            throw invalid("역할은 중복해서 지정할 수 없습니다.");
+        }
+        if (directory.findRoleIds(roleIds).size() != roleIds.size()) {
+            throw new ApiProblem(HttpStatus.NOT_FOUND, "NOT_FOUND", "지정한 역할을 찾을 수 없습니다.");
+        }
+        directory.replaceRoles(employee.id(), roleIds);
+        directory.audit("EMPLOYEE", actor, "EMPLOYEE_ROLES_SET", employee.id(), traceId);
+        return response(employee, roleIds);
     }
 
     private void requireCurrentAdmin(String actor) {
