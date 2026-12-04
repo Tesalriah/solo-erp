@@ -1,6 +1,7 @@
 package com.soloerp.erp.employee.service;
 
 import java.util.List;
+import java.util.UUID;
 
 import com.soloerp.erp.employee.dto.AccountCreate;
 import com.soloerp.erp.employee.dto.AccountResponse;
@@ -72,6 +73,21 @@ public class EmployeeAdministration {
         directory.replaceRoles(employee.id(), roleIds);
         directory.audit("EMPLOYEE", actor, "EMPLOYEE_ROLES_SET", employee.id(), traceId);
         return response(employee, roleIds);
+    }
+
+    @Transactional
+    public void prepareInitialAdmin(String loginId, String password) {
+        if (loginId.isBlank() || loginId.length() > 160 || password.isBlank() || password.length() > 128) {
+            throw new IllegalArgumentException("최초 관리자 로그인 아이디와 비밀번호 설정을 확인해 주세요.");
+        }
+        long role = directory.lockBootstrapRole(ADMIN_ROLE);
+        if (directory.roleIsAssigned(role)) {
+            return;
+        }
+        var employee = directory.addEmployee(new Employee("BOOTSTRAP-HQ-ADMIN", "초기 본사 관리자", null, null));
+        directory.addAccount(new EmployeeLoginAccount(employee.id(), loginId, passwords.encode(password)));
+        directory.replaceRoles(employee.id(), List.of(role));
+        directory.audit("SYSTEM", "LOCAL_BOOTSTRAP", "INITIAL_ADMIN_CREATE", employee.id(), UUID.randomUUID().toString());
     }
 
     private void requireCurrentAdmin(String actor) {

@@ -89,6 +89,21 @@ public class EmployeeDirectory {
         }
     }
 
+    // 관리자 역할 행을 잠가 동시에 시작한 초기화가 관리자 계정을 중복 발급하지 않게 한다.
+    public long lockBootstrapRole(String code) {
+        jdbc.sql("""
+                INSERT INTO `role` (code, name) VALUES (:code, '본사 관리자')
+                ON DUPLICATE KEY UPDATE id = id
+                """).param("code", code).update();
+        return jdbc.sql("SELECT id FROM `role` WHERE code = :code FOR UPDATE")
+                .param("code", code).query(Long.class).single();
+    }
+
+    public boolean roleIsAssigned(long role) {
+        return jdbc.sql("SELECT COUNT(*) FROM employee_role WHERE role_id = :role")
+                .param("role", role).query(Long.class).single() > 0;
+    }
+
     public void audit(String actorType, String actor, String operation, long target, String traceId) {
         jdbc.sql("""
                 INSERT INTO audit_log
