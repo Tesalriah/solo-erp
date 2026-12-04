@@ -8,18 +8,23 @@ import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotEmpty;
 import jakarta.validation.constraints.Size;
 
+import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.security.authentication.AuthenticationManager;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.core.Authentication;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.security.web.authentication.logout.LogoutHandler;
 import org.springframework.security.web.authentication.session.SessionAuthenticationStrategy;
 import org.springframework.security.web.context.SecurityContextRepository;
 import org.springframework.security.web.csrf.CsrfToken;
+import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.ResponseStatus;
 import org.springframework.web.bind.annotation.RestController;
 
 @RestController
@@ -29,12 +34,14 @@ public class StaffSessionController {
     private final AuthenticationManager staffAuthentication;
     private final SessionAuthenticationStrategy sessions;
     private final SecurityContextRepository contexts;
+    private final LogoutHandler logout;
 
     StaffSessionController(AuthenticationManager staffAuthentication, SessionAuthenticationStrategy sessions,
-                           SecurityContextRepository contexts) {
+                           SecurityContextRepository contexts, LogoutHandler logout) {
         this.staffAuthentication = staffAuthentication;
         this.sessions = sessions;
         this.contexts = contexts;
+        this.logout = logout;
     }
 
     @GetMapping("/csrf")
@@ -58,6 +65,12 @@ public class StaffSessionController {
     @GetMapping("/session")
     StaffSession session(@AuthenticationPrincipal StaffPrincipal staff) {
         return staff.session();
+    }
+
+    @DeleteMapping("/session")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    void logout(HttpServletRequest request, HttpServletResponse response, Authentication authentication) {
+        logout.logout(request, response, authentication);
     }
 
     record CsrfResponse(String token) {
