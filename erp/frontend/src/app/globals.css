@@ -2,10 +2,14 @@
 
 @theme {
   --color-canvas: #f8f9fb;
-  --color-ink: #172634;
-  --color-muted: #445363;
-  --color-brand: #214e87;
+  --color-ink: #17243a;
+  --color-muted: #526079;
+  --color-brand: #274ca2;
+  --color-brand-hover: #203e86;
   --color-brand-soft: #e5edf9;
-  --color-outline: #d7dfe8;
-  --font-sans: system-ui, "Malgun Gothic", sans-serif;
+  --color-outline: #d8e0eb;
+  --color-field: #c8d2e0;
+  --color-danger: #9f1b25;
+  --color-danger-soft: #fff2f2;
+  --font-sans: "Malgun Gothic", system-ui, sans-serif;
 }
