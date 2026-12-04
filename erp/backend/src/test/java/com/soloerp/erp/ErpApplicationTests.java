@@ -40,6 +40,7 @@ class ErpApplicationTests {
     private static final String SESSION_COOKIE = "SOLOERP_ERP_SESSION";
     private static final String SESSION_PATH = "/api/v1/auth/session";
     private static final String PERMISSION_PATH = "/api/v1/test/staff-access";
+    // 비밀번호 길이 상한인 128자를 채우고 한글을 섞어 문자 길이와 바이트 길이의 차이를 검증한다.
     private static final String PASSWORD = UUID.randomUUID() + "비".repeat(92);
 
     @Container
@@ -51,11 +52,13 @@ class ErpApplicationTests {
     @Autowired
     ObjectMapper json;
 
+    // 테스트 데이터는 Flyway로 초기화한 전용 MySQL 컨테이너에만 저장한다.
     @DynamicPropertySource
     static void datasource(DynamicPropertyRegistry registry) {
         registry.add("spring.datasource.url", mysql::getJdbcUrl);
         registry.add("spring.datasource.username", mysql::getUsername);
         registry.add("spring.datasource.password", mysql::getPassword);
+        // 임의 포트의 HTTP 서버에서 세션 쿠키를 주고받도록 Secure 옵션을 끈다.
         registry.add("server.servlet.session.cookie.secure", () -> false);
     }
 
@@ -81,11 +84,13 @@ class ErpApplicationTests {
                     (11, 'HQ_READ', '본사 조회'), (12, 'STAFF_READ', '직원 조회')
                 """).update();
         jdbc.sql("INSERT INTO permission (id, code, name) VALUES (21, 'staff:read', '직원 조회')").update();
+        // 본사 담당자는 두 조건을 모두 충족하고, 매장 직원과 인턴은 각각 한 조건만 충족한다.
         jdbc.sql("INSERT INTO employee_role (employee_id, role_id) VALUES (101, 11), (101, 12), (102, 12), (105, 11)")
                 .update();
         jdbc.sql("INSERT INTO role_permission (role_id, permission_id) VALUES (12, 21)").update();
     }
 
+    // 로그인 전후 세션을 구분하고, 로그아웃 뒤 쿠키와 서버 세션이 모두 만료되는지 확인한다.
     @Test
     void rotatesSessionAndCsrfOnLoginAndInvalidatesSessionOnLogout() throws Exception {
         try (var browser = new Browser(); var replay = HttpClient.newHttpClient()) {
@@ -109,6 +114,7 @@ class ErpApplicationTests {
             assertThat(current.statusCode()).isEqualTo(200);
             assertThat(body(current)).isEqualTo(session);
 
+            // 로그인 전에 받은 CSRF 토큰은 새 세션에서 거절되고 재발급한 토큰만 통과해야 한다.
             assertError(browser.send("DELETE", SESSION_PATH, firstCsrf, null), 403, "CSRF_INVALID");
             var loggedOut = browser.send("DELETE", SESSION_PATH, csrf(browser), null);
             assertThat(loggedOut.statusCode()).isEqualTo(204);
@@ -118,10 +124,12 @@ class ErpApplicationTests {
                         assertThat(expired.hasExpired()).isTrue());
             });
             assertError(browser.send("GET", SESSION_PATH, null, null), 401, "UNAUTHENTICATED");
+            // 만료된 쿠키를 강제로 다시 보내 서버에서도 세션이 무효화됐는지 확인한다.
             assertError(replaySession(replay, staffId), 401, "UNAUTHENTICATED");
         }
     }
 
+    // 틀린 비밀번호, 존재하지 않는 계정, 퇴사 직원, 비활성 계정에 동일한 401을 반환하는지 확인한다.
     @Test
     void rejectsWrongPasswordUnknownAccountAndInactiveStaff() throws Exception {
         try (var browser = new Browser()) {
@@ -134,6 +142,7 @@ class ErpApplicationTests {
         }
     }
 
+    // CSRF 오류는 403, 입력 형식과 길이 위반은 400으로 구분되는지 확인한다.
     @Test
     void rejectsMissingOrInvalidCsrfAndReportsInvalidInput() throws Exception {
         try (var browser = new Browser()) {
@@ -149,10 +158,12 @@ class ErpApplicationTests {
         }
     }
 
+    // 역할과 세부 권한을 모두 갖춘 직원만 보호된 메서드를 호출할 수 있는지 확인한다.
     @Test
     void enforcesBothRoleAndPermissionOnProtectedMethods() throws Exception {
         try (var reader = new Browser(); var staff = new Browser(); var intern = new Browser()) {
             assertError(reader.send("GET", PERMISSION_PATH, null, null), 401, "UNAUTHENTICATED");
+            // 보호된 API와 함께 공개 상태 확인 및 OpenAPI 경로도 점검한다.
             assertThat(reader.send("GET", "/actuator/health", null, null).statusCode()).isEqualTo(200);
             assertThat(reader.send("GET", "/v3/api-docs", null, null).statusCode()).isEqualTo(200);
             assertThat(login(reader, csrf(reader), "hq-reader", PASSWORD).statusCode()).isEqualTo(200);
@@ -230,6 +241,7 @@ class ErpApplicationTests {
         }
     }
 
+    // 테스트 컨텍스트에만 등록해 실제 HTTP 요청에서 메서드 권한 검사를 확인한다.
     @RestController
     static class PermissionProbe {
         @GetMapping(PERMISSION_PATH)
