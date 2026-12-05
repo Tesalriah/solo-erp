@@ -11,5 +11,15 @@
   --color-field: #c8d2e0;
   --color-danger: #9f1b25;
   --color-danger-soft: #fff2f2;
+  --color-dashboard-canvas: #f8fafd;
+  --color-dashboard-frame: #c9d4e3;
+  --color-dashboard-menu: #43536d;
+  --color-dashboard-active: #eaf0fc;
+  --color-dashboard-active-text: #20499c;
+  --color-dashboard-control: #344762;
+  --color-dashboard-table: #f1f4f9;
+  --color-dashboard-row: #e6ebf2;
+  --color-dashboard-warning-soft: #fbf1d9;
+  --color-dashboard-warning: #744d16;
   --font-sans: "Malgun Gothic", system-ui, sans-serif;
 }
