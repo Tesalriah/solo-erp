@@ -1,6 +1,6 @@
 "use client";
 
-import { useRef, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 
 import { LOGIN_ID_MAX_LENGTH, PASSWORD_MAX_LENGTH } from "./contract";
 import { signIn, signInError } from "./client";
@@ -10,12 +10,16 @@ const field =
 
 export function LoginForm() {
   const active = useRef(false);
+  const [ready, setReady] = useState(false);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
 
+  // 초기 렌더에서 브라우저가 로그인 폼을 기본 방식으로 전송하지 못하게 한다.
+  useEffect(() => setReady(true), []);
+
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (active.current) return;
+    if (!ready || active.current) return;
 
     active.current = true;
     setPending(true);
@@ -35,6 +39,7 @@ export function LoginForm() {
 
   return (
     <form
+      method="post"
       onSubmit={submit}
       aria-busy={pending}
       aria-describedby={error ? "login-error" : undefined}
@@ -42,7 +47,7 @@ export function LoginForm() {
     >
       <h2 className="text-[19px] leading-[1.3] font-bold">ERP 계정으로 로그인</h2>
       <p className="mt-2 text-[13px] leading-relaxed text-muted">발급받은 ERP 직원 계정을 입력해 주세요.</p>
-      <fieldset disabled={pending} className="mt-4 flex min-w-0 flex-col gap-3">
+      <fieldset disabled={!ready || pending} className="mt-4 flex min-w-0 flex-col gap-3">
         <label className="grid gap-1 text-xs leading-[1.55] font-bold">
           직원 아이디
           <input
