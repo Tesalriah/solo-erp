@@ -2,7 +2,9 @@ package com.soloerp.erp.catalog.repository;
 
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 import java.util.function.BiFunction;
+import java.util.stream.Collectors;
 
 import com.soloerp.erp.catalog.dto.CatalogInput.ProductSearch;
 import com.soloerp.erp.catalog.dto.CatalogInput.Search;
@@ -133,6 +135,13 @@ public class CatalogRepository {
         return entities.createQuery("""
                 SELECT sku FROM ProductSku sku WHERE sku.productId IN :productIds ORDER BY sku.id
                 """, ProductSku.class).setParameter("productIds", productIds).getResultList();
+    }
+
+    public Set<String> issuedSkuCodes(String base) {
+        return entities.createQuery("""
+                SELECT sku.skuCode FROM ProductSku sku WHERE sku.skuCode = :base OR sku.skuCode LIKE :suffixed
+                """, String.class).setParameter("base", base).setParameter("suffixed", base + "-%")
+                .getResultList().stream().map(code -> code.toUpperCase(Locale.ROOT)).collect(Collectors.toSet());
     }
 
     // 같은 SKU에 대한 부분 수정은 행 잠금 아래에서 기존 값을 읽는다.
