@@ -35,6 +35,8 @@ services:
       context: ./erp/frontend
     ports:
       - "127.0.0.1:3000:3000"
+    environment:
+      ERP_BACKEND_URL: http://erp-backend:8080
     depends_on:
       erp-backend:
         condition: service_healthy

@@ -1,26 +1,31 @@
-const areas = [
-  { title: "기준정보", description: "상품·SKU, 거래처, 장소" },
-  { title: "재고", description: "재고·예약·이력" },
-  { title: "구매·물류", description: "발주·입고·출고·이동" },
-];
+import { redirect } from "next/navigation";
 
-export default function Home() {
+import { CONNECTION_ERROR } from "../auth/client";
+import { loadStaffSession } from "../auth/server";
+import { Dashboard } from "../dashboard/dashboard";
+import { ErpHeader } from "./erp-header";
+
+export default async function Home() {
+  const session = await loadStaffSession();
+  if (session.kind === "signed-out") redirect("/login");
+
+  if (session.kind === "unavailable") {
+    return (
+      <>
+        <ErpHeader />
+        <main className="mx-auto w-full max-w-[1040px] px-6 py-8">
+          <h1 className="text-[26px] font-bold">세션 확인 실패</h1>
+          <p role="alert" className="mt-2 text-sm text-muted">{CONNECTION_ERROR}</p>
+          <a href="/" className="mt-4 inline-block text-sm font-bold text-brand underline underline-offset-4">다시 확인</a>
+        </main>
+      </>
+    );
+  }
+
   return (
-    <main className="mx-auto max-w-4xl px-6 py-[clamp(2rem,9vw,6rem)] leading-normal">
-      <p className="mb-4 w-fit rounded-md bg-brand-soft px-2.5 py-1 font-bold text-brand">ERP 운영</p>
-      <h1 className="text-[clamp(2.4rem,8vw,4rem)] font-bold tracking-[-0.06em]">SOLOERP</h1>
-      <p className="mt-3 mb-12 text-muted">본사와 물류센터의 상품, 재고, 구매 업무를 관리합니다.</p>
-      <section aria-label="업무 범위">
-        <h2 className="mb-4 text-lg font-bold">업무 범위</h2>
-        <ul className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,12rem),1fr))] gap-3.5">
-          {areas.map(({ title, description }) => (
-            <li key={title} className="min-h-30 rounded-lg border border-outline bg-white p-4">
-              <h3 className="font-bold text-brand">{title}</h3>
-              <p className="mt-2 text-muted">{description}</p>
-            </li>
-          ))}
-        </ul>
-      </section>
-    </main>
+    <article className="flex min-h-dvh w-full flex-col bg-dashboard-canvas">
+      <ErpHeader staff={session.staff} />
+      <Dashboard />
+    </article>
   );
 }
