@@ -3,6 +3,7 @@ package com.soloerp.erp.employee.service;
 import java.util.List;
 import java.util.UUID;
 
+import com.soloerp.erp.audit.repository.AuditLog;
 import com.soloerp.erp.employee.dto.AccountCreate;
 import com.soloerp.erp.employee.dto.AccountResponse;
 import com.soloerp.erp.employee.dto.EmployeeCreate;
@@ -25,10 +26,12 @@ public class EmployeeAdministration {
 
     private final EmployeeDirectory directory;
     private final PasswordEncoder passwords;
+    private final AuditLog audit;
 
-    EmployeeAdministration(EmployeeDirectory directory, PasswordEncoder passwords) {
+    EmployeeAdministration(EmployeeDirectory directory, PasswordEncoder passwords, AuditLog audit) {
         this.directory = directory;
         this.passwords = passwords;
+        this.audit = audit;
     }
 
     @Transactional
@@ -42,7 +45,7 @@ public class EmployeeAdministration {
             throw duplicate("이미 사용 중인 사번입니다.");
         }
         var employee = directory.addEmployee(new Employee(input.employeeCode(), input.name(), departmentId, locationId));
-        directory.audit("EMPLOYEE", actor, "EMPLOYEE_CREATE", employee.id(), traceId);
+        audit.recordSuccess("EMPLOYEE", actor, "EMPLOYEE_CREATE", "EMPLOYEE", employee.id().toString(), traceId);
         return response(employee, List.of());
     }
 
@@ -55,7 +58,7 @@ public class EmployeeAdministration {
         }
         directory.addAccount(new EmployeeLoginAccount(employee.id(), input.loginId(), passwords.encode(input.password())));
         // 감사 이력에는 요청자와 대상 사원 ID만 기록한다.
-        directory.audit("EMPLOYEE", actor, "EMPLOYEE_ACCOUNT_CREATE", employee.id(), traceId);
+        audit.recordSuccess("EMPLOYEE", actor, "EMPLOYEE_ACCOUNT_CREATE", "EMPLOYEE", employee.id().toString(), traceId);
         return new AccountResponse(idOf(employee.id()), input.loginId(), true);
     }
 
@@ -71,7 +74,7 @@ public class EmployeeAdministration {
             throw new ApiProblem(HttpStatus.NOT_FOUND, "NOT_FOUND", "지정한 역할을 찾을 수 없습니다.");
         }
         directory.replaceRoles(employee.id(), roleIds);
-        directory.audit("EMPLOYEE", actor, "EMPLOYEE_ROLES_SET", employee.id(), traceId);
+        audit.recordSuccess("EMPLOYEE", actor, "EMPLOYEE_ROLES_SET", "EMPLOYEE", employee.id().toString(), traceId);
         return response(employee, roleIds);
     }
 
@@ -87,7 +90,7 @@ public class EmployeeAdministration {
         var employee = directory.addEmployee(new Employee("BOOTSTRAP-HQ-ADMIN", "초기 본사 관리자", null, null));
         directory.addAccount(new EmployeeLoginAccount(employee.id(), loginId, passwords.encode(password)));
         directory.replaceRoles(employee.id(), List.of(role));
-        directory.audit("SYSTEM", "LOCAL_BOOTSTRAP", "INITIAL_ADMIN_CREATE", employee.id(), UUID.randomUUID().toString());
+        audit.recordSuccess("SYSTEM", "LOCAL_BOOTSTRAP", "INITIAL_ADMIN_CREATE", "EMPLOYEE", employee.id().toString(), UUID.randomUUID().toString());
     }
 
     private void requireCurrentAdmin(String actor) {
