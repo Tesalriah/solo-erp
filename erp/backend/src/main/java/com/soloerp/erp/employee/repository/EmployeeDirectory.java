@@ -103,14 +103,4 @@ public class EmployeeDirectory {
         return jdbc.sql("SELECT COUNT(*) FROM employee_role WHERE role_id = :role")
                 .param("role", role).query(Long.class).single() > 0;
     }
-
-    public void audit(String actorType, String actor, String operation, long target, String traceId) {
-        jdbc.sql("""
-                INSERT INTO audit_log
-                    (actor_type, actor_identifier, operation, target_type, target_identifier,
-                     trace_id, result, occurred_at)
-                VALUES (:actorType, :actor, :operation, 'EMPLOYEE', :target, :traceId, 'SUCCESS', UTC_TIMESTAMP(6))
-                """).param("actorType", actorType).param("actor", actor).param("operation", operation)
-                .param("target", Long.toString(target)).param("traceId", traceId).update();
-    }
 }
