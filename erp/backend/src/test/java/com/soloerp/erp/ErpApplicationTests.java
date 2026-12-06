@@ -312,6 +312,194 @@ class ErpApplicationTests {
                 .query(Long.class).single()).isEqualTo(1L);
     }
 
+    // Swagger에 실제 카테고리·시즌 경로와 SKU 요청 계약이 표시되는지 확인한다.
+    @Test
+    void documentsCatalogRoutesAndSkuRequestInSwagger() throws Exception {
+        try (var browser = new Browser()) {
+            var result = browser.send("GET", "/v3/api-docs", null, null);
+            assertThat(result.statusCode()).isEqualTo(200);
+            var document = body(result);
+            var paths = document.path("paths");
+            assertThat(paths.path("/api/v1/admin/categories").path("post").isObject()).isTrue();
+            assertThat(paths.path("/api/v1/admin/seasons/{id}").path("patch").isObject()).isTrue();
+            var requestSchema = paths.path("/api/v1/admin/products/{productId}/skus").path("post")
+                    .path("requestBody").path("content").path("application/json").path("schema").path("$ref");
+            assertThat(requestSchema.asString()).endsWith("/SkuCreate");
+            assertThat(document.path("components").path("schemas").path("SkuCreate").path("properties")
+                    .path("basePrice").path("type").asString()).isEqualTo("string");
+        }
+    }
+
+    // 카테고리·시즌의 등록과 상태 수정, 검색·정렬·페이지 경계가 명세와 일치하는지 확인한다.
+    @Test
+    void managesCatalogReferencesWithStablePages() throws Exception {
+        try (var manager = new Browser()) {
+            var access = catalogManager(manager, "CAT-PAGES");
+            var category = "/api/v1/admin/categories";
+            var season = "/api/v1/admin/seasons";
+            var first = created(manager, category, access.token(), Map.of("code", "CAT-PAGE-B", "name", "B 분류"));
+            var second = created(manager, category, access.token(), Map.of("code", "CAT-PAGE-A", "name", "A 분류"));
+            var firstId = first.path("id").asText();
+            var secondId = second.path("id").asText();
+            var currentSeason = created(manager, season, access.token(), Map.of("code", "CAT-PAGE-S", "name", "여름"));
+            var seasonPath = season + "/" + currentSeason.path("id").asText();
+
+            var firstPage = readCatalog(manager, category + "?q=CAT-PAGE&size=1");
+            assertThat(firstPage.path("items").get(0).path("id").asText()).isEqualTo(secondId);
+            assertThat(firstPage.path("hasNext").asBoolean()).isTrue();
+            assertThat(firstPage.path("page").asInt()).isZero();
+            var secondPage = readCatalog(manager, category + "?q=CAT-PAGE&size=1&page=1");
+            assertThat(secondPage.path("items").get(0).path("id").asText()).isEqualTo(firstId);
+            assertThat(secondPage.path("hasNext").asBoolean()).isFalse();
+            assertThat(readCatalog(manager, category + "?page=2147483647&size=100").path("items").size()).isZero();
+
+            assertThat(write(manager, "PATCH", category + "/" + firstId, access.token(), Map.of("active", false))
+                    .statusCode()).isEqualTo(200);
+            var disabled = readCatalog(manager, category + "/" + firstId);
+            assertThat(disabled.path("active").asBoolean()).isFalse();
+            assertThat(disabled.path("code").asText()).isEqualTo("CAT-PAGE-B");
+            assertThat(write(manager, "PATCH", seasonPath, access.token(), Map.of("name", "한여름"))
+                    .statusCode()).isEqualTo(200);
+            assertThat(readCatalog(manager, seasonPath).path("name").asText()).isEqualTo("한여름");
+            assertThat(readCatalog(manager, season + "?q=CAT-PAGE").path("items").size()).isEqualTo(1);
+
+            assertError(write(manager, "POST", category, access.token(), Map.of("code", "CAT-PAGE-A", "name", "중복")),
+                    409, "DUPLICATE_RESOURCE");
+            assertError(manager.send("GET", category + "?size=101", null, null), 400, "VALIDATION_FAILED");
+            assertError(manager.send("GET", season + "/99999999", null, null), 404, "NOT_FOUND");
+        }
+    }
+
+    // 상품과 SKU 변경을 다시 조회하고, 중복 바코드 실패 시 가격과 감사 기록도 롤백되는지 확인한다.
+    @Test
+    void managesProductsAndSkusWithoutRewritingIssuedCodes() throws Exception {
+        try (var manager = new Browser()) {
+            var access = catalogManager(manager, "CAT-PRODUCTS");
+            var productRoute = "/api/v1/admin/products";
+            var categoryId = created(manager, "/api/v1/admin/categories", access.token(),
+                    Map.of("code", "CAT-PRODUCT-C", "name", "의류")).path("id").asText();
+            var seasonId = created(manager, "/api/v1/admin/seasons", access.token(),
+                    Map.of("code", "CAT-PRODUCT-S", "name", "봄")).path("id").asText();
+            var product = created(manager, productRoute, access.token(),
+                    Map.of("name", "테스트 상품", "categoryId", categoryId, "seasonId", seasonId));
+            var productPath = productRoute + "/" + product.path("productId").asText();
+            var otherProduct = created(manager, productRoute, access.token(),
+                    Map.of("name", "별도 상품", "categoryId", categoryId));
+            var otherSkuPath = productRoute + "/" + otherProduct.path("productId").asText() + "/skus";
+            var skuInput = Map.of("color", "검은색".repeat(24), "size", "M", "barcode", "CAT_BARCODE_A",
+                    "purchaseCost", "14000", "basePrice", "999999999999999");
+            var sku = created(manager, productPath + "/skus", access.token(), skuInput);
+            var skuId = sku.path("skuId").asText();
+            assertThat(skuId).startsWith("SKU-");
+            assertThat(sku.path("basePrice").asText()).isEqualTo("999999999999999");
+            assertThat(sku.path("basePrice").isTextual()).isTrue();
+            assertError(write(manager, "POST", otherSkuPath, access.token(), skuInput), 409, "DUPLICATE_RESOURCE");
+            assertError(write(manager, "POST", productPath + "/skus", access.token(),
+                    Map.of("color", "검정", "size", "S", "basePrice", 1000, "purchaseCost", "400")), 400, "VALIDATION_FAILED");
+            var secondSku = created(manager, otherSkuPath, access.token(),
+                    Map.of("color", "흰색", "size", "S", "barcode", "CATXBARCODE_B", "purchaseCost", "500", "basePrice", "1000"));
+            var otherSkuId = secondSku.path("skuId").asText();
+            assertThat(otherSkuId).isNotEqualTo(skuId);
+            var otherSkuAdminPath = "/api/v1/admin/skus/" + otherSkuId;
+            assertError(write(manager, "PATCH", otherSkuAdminPath, access.token(),
+                    Map.of("barcode", "CAT_BARCODE_A", "basePrice", "1200")), 409, "DUPLICATE_RESOURCE");
+            assertThat(jdbc.sql("SELECT base_price FROM product_variant WHERE sku_code = :code").param("code", otherSkuId)
+                    .query(Long.class).single()).isEqualTo(1000L);
+            assertThat(jdbc.sql("SELECT COUNT(*) FROM audit_log WHERE operation = 'SKU_UPDATE' AND target_identifier = :code")
+                    .param("code", otherSkuId).query(Long.class).single()).isZero();
+
+            var skuPath = "/api/v1/admin/skus/" + skuId;
+            assertError(write(manager, "PATCH", skuPath, access.token(), Map.of("skuId", otherSkuId)),
+                    400, "VALIDATION_FAILED");
+            var hits = readCatalog(manager, productRoute + "?q=CAT_BARCODE&categoryId=" + categoryId
+                    + "&seasonId=" + seasonId + "&active=true&size=1");
+            assertThat(hits.path("items").size()).isEqualTo(1);
+            assertThat(hits.path("items").get(0).path("skus").get(0).path("skuId").asText()).isEqualTo(skuId);
+            assertThat(hits.path("hasNext").asBoolean()).isFalse();
+            assertThat(readCatalog(manager, productRoute + "?q=CAT_BARCODE").path("items").size()).isEqualTo(1);
+            assertThat(readCatalog(manager, productRoute + "?q=" + skuId).path("items").size()).isEqualTo(1);
+
+            var changed = manager.send("PATCH", skuPath, access.token(), """
+                    {"barcode":null,"basePrice":"23000","active":false}
+                    """);
+            assertThat(changed.statusCode()).isEqualTo(200);
+            assertThat(body(changed).path("skuId").asText()).isEqualTo(skuId);
+            assertThat(body(changed).path("barcode").isNull()).isTrue();
+            var traceId = changed.headers().firstValue("X-Trace-Id").orElseThrow();
+            assertThat(jdbc.sql("""
+                    SELECT target_identifier FROM audit_log WHERE operation = 'SKU_UPDATE' AND trace_id = :traceId
+                    """).param("traceId", traceId).query(String.class).single()).isEqualTo(skuId);
+            assertThat(manager.send("PATCH", productPath, access.token(), """
+                    {"name":"수정 상품","seasonId":null,"active":false}
+                    """).statusCode()).isEqualTo(200);
+            var detail = readCatalog(manager, productPath);
+            assertThat(detail.path("seasonId").isNull()).isTrue();
+            assertThat(detail.path("name").asText()).isEqualTo("수정 상품");
+            assertThat(detail.path("active").asBoolean()).isFalse();
+            assertThat(detail.path("skus").get(0).path("purchaseCost").asText()).isEqualTo("14000");
+            assertThat(detail.path("skus").get(0).path("basePrice").asText()).isEqualTo("23000");
+            assertThat(detail.path("skus").get(0).path("active").asBoolean()).isFalse();
+
+            assertError(write(manager, "POST", productRoute, access.token(), Map.of("name", "미등록 분류", "categoryId", "99999999")),
+                    400, "VALIDATION_FAILED");
+            assertError(write(manager, "PATCH", "/api/v1/admin/skus/SKU-missing", access.token(), Map.of("active", false)),
+                    404, "NOT_FOUND");
+        }
+    }
+
+    // 미인증, 일반 직원, CSRF 누락과 권한이 회수된 기존 세션의 요청을 각각 거절한다.
+    @Test
+    void protectsCatalogReadsAndWritesWithCurrentPermissionAndCsrf() throws Exception {
+        try (var anonymous = new Browser(); var manager = new Browser(); var staff = new Browser(); var admin = new Browser()) {
+            var route = "/api/v1/admin/categories";
+            var request = Map.of("code", "CAT-DENIED", "name", "등록 차단 확인");
+            assertError(anonymous.send("GET", route, null, null), 401, "UNAUTHENTICATED");
+            assertThat(login(staff, csrf(staff), "staff", PASSWORD).statusCode()).isEqualTo(200);
+            assertError(staff.send("GET", route, null, null), 403, "FORBIDDEN");
+            assertError(write(staff, "POST", route, csrf(staff), request), 403, "FORBIDDEN");
+
+            var access = catalogManager(manager, "CAT-REVOKED");
+            assertError(write(manager, "POST", route, null, request), 403, "CSRF_INVALID");
+            assertThat(write(admin, "PUT", ADMIN_PATH + "/" + access.employeeId() + "/roles", loginAdmin(admin),
+                    Map.of("roleIds", List.of())).statusCode()).isEqualTo(200);
+            assertError(manager.send("GET", route, null, null), 403, "FORBIDDEN");
+            assertError(write(manager, "POST", route, access.token(), request), 403, "FORBIDDEN");
+            assertThat(jdbc.sql("SELECT COUNT(*) FROM category WHERE code = 'CAT-DENIED'").query(Long.class).single())
+                    .isZero();
+        }
+    }
+
+    // 마이그레이션에 등록된 역할을 실제 관리자 API로 부여하고 직원 세션을 만든다.
+    private CatalogAccess catalogManager(Browser manager, String employeeCode) throws Exception {
+        try (var admin = new Browser()) {
+            var token = loginAdmin(admin);
+            var employeeId = register(admin, token, employeeCode).path("id").asText();
+            var path = ADMIN_PATH + "/" + employeeId;
+            assertThat(write(admin, "POST", path + "/account", token,
+                    Map.of("loginId", employeeCode, "password", PASSWORD)).statusCode()).isEqualTo(201);
+            var roleId = jdbc.sql("SELECT id FROM `role` WHERE code = 'CATALOG_MANAGER'").query(Long.class).single();
+            assertThat(write(admin, "PUT", path + "/roles", token, Map.of("roleIds", List.of(roleId.toString())))
+                    .statusCode()).isEqualTo(200);
+            assertThat(login(manager, csrf(manager), employeeCode, PASSWORD).statusCode()).isEqualTo(200);
+            return new CatalogAccess(employeeId, csrf(manager));
+        }
+    }
+
+    private JsonNode created(Browser browser, String path, String token, Map<String, ?> data) throws Exception {
+        var response = write(browser, "POST", path, token, data);
+        assertThat(response.statusCode()).as("%s: %s", path, response.body()).isEqualTo(201);
+        return body(response);
+    }
+
+    private JsonNode readCatalog(Browser browser, String path) throws Exception {
+        var response = browser.send("GET", path, null, null);
+        assertThat(response.statusCode()).as("%s: %s", path, response.body()).isEqualTo(200);
+        return body(response);
+    }
+
+    private record CatalogAccess(String employeeId, String token) {
+    }
+
     private String loginAdmin(Browser browser) throws Exception {
         assertThat(login(browser, csrf(browser), ADMIN_LOGIN, PASSWORD).statusCode()).isEqualTo(200);
         return csrf(browser);
