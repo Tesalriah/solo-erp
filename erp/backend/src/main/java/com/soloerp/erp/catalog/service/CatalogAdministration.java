@@ -1,7 +1,6 @@
 package com.soloerp.erp.catalog.service;
 
 import java.util.List;
-import java.util.UUID;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
@@ -29,6 +28,7 @@ import com.soloerp.erp.web.ApiProblem;
 import org.springframework.http.HttpStatus;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 
 @Service
@@ -123,12 +123,13 @@ public class CatalogAdministration {
         return response(product, catalog.skus(List.of(product.id())));
     }
 
-    @Transactional
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     public StaffSku createSku(String productId, SkuCreate input, String actor, String traceId) {
         requireCurrentPermission(actor);
-        var product = product(productId, false);
-        // 코드는 ERP가 발급한다. DB 유일 키가 동시 요청의 코드·바코드 중복을 차단한다.
-        var code = "SKU-" + UUID.randomUUID();
+        var product = product(productId, true);
+        // 상품 행을 잠근 뒤 직전 발급 결과를 읽어 같은 상품의 동시 발급을 직렬화한다.
+        var base = SkuCode.base(product.id(), input.color(), input.size());
+        var code = SkuCode.next(base, catalog.issuedSkuCodes(base));
         var sku = new ProductSku(product.id(), code, input.color(), input.size(), input.barcode(), input.purchaseCost(),
                 input.basePrice());
         catalog.add(sku);

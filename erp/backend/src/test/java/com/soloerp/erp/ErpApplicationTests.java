@@ -9,8 +9,10 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.Executors;
 
 import com.soloerp.erp.employee.service.EmployeeAdministration;
 
@@ -390,7 +392,7 @@ class ErpApplicationTests {
                     "purchaseCost", "14000", "basePrice", "999999999999999");
             var sku = created(manager, productPath + "/skus", access.token(), skuInput);
             var skuId = sku.path("skuId").asText();
-            assertThat(skuId).startsWith("SKU-");
+            assertThat(skuId).matches("P[0-9]{6,19}-C[0-9A-F]{8}-M");
             assertThat(sku.path("basePrice").asText()).isEqualTo("999999999999999");
             assertThat(sku.path("basePrice").isTextual()).isTrue();
             assertError(write(manager, "POST", otherSkuPath, access.token(), skuInput), 409, "DUPLICATE_RESOURCE");
@@ -444,6 +446,42 @@ class ErpApplicationTests {
                     400, "VALIDATION_FAILED");
             assertError(write(manager, "PATCH", "/api/v1/admin/skus/SKU-missing", access.token(), Map.of("active", false)),
                     404, "NOT_FOUND");
+        }
+    }
+
+    // 같은 상품·옵션의 동시 요청에도 충돌 없는 코드를 발급하고 기존 코드의 수정 경로를 보존한다.
+    @Test
+    void issuesReadableSkuCodesForConcurrentRequestsAndKeepsLegacyCodes() throws Exception {
+        try (var manager = new Browser(); var requests = Executors.newVirtualThreadPerTaskExecutor()) {
+            var access = catalogManager(manager, "CAT-SKU-CODES");
+            var categoryId = created(manager, "/api/v1/admin/categories", access.token(),
+                    Map.of("code", "CAT-SKU-C", "name", "셔츠")).path("id").asString();
+            var product = created(manager, "/api/v1/admin/products", access.token(),
+                    Map.of("name", "SKU 코드 발급 테스트", "categoryId", categoryId));
+            var productId = product.path("productId").asString();
+            var path = "/api/v1/admin/products/" + productId + "/skus";
+            var prefix = String.format(Locale.ROOT, "P%06d-NV-M", Long.parseLong(productId));
+            jdbc.sql("""
+                    INSERT INTO product_variant (product_id, sku_code, color, size, purchase_cost, base_price)
+                    VALUES (:productId, 'SKU-LEGACY-TEST', '블랙', 'S', 1000, 2000)
+                    """).param("productId", Long.parseLong(productId)).update();
+
+            var first = requests.submit(() -> created(manager, path, access.token(),
+                    Map.of("color", "네이비", "size", "M", "barcode", "SKU-CODE-NV-1", "purchaseCost", "14000", "basePrice", "28000")));
+            var second = requests.submit(() -> created(manager, path, access.token(),
+                    Map.of("color", "Navy", "size", "Ｍ", "barcode", "SKU-CODE-NV-2", "purchaseCost", "14000", "basePrice", "28000")));
+            assertThat(List.of(first.get().path("skuId").asString(), second.get().path("skuId").asString()))
+                    .containsExactlyInAnyOrder(prefix, prefix + "-02");
+
+            var free = created(manager, path, access.token(),
+                    Map.of("color", "검정", "size", "프리사이즈", "purchaseCost", "1000", "basePrice", "2000"));
+            assertThat(free.path("skuId").asString()).isEqualTo(prefix.replace("-NV-M", "-BK-FREE"));
+
+            var legacy = write(manager, "PATCH", "/api/v1/admin/skus/SKU-LEGACY-TEST",
+                    access.token(), Map.of("active", false));
+            assertThat(legacy.statusCode()).isEqualTo(200);
+            assertThat(body(legacy).path("skuId").asString()).isEqualTo("SKU-LEGACY-TEST");
+            assertThat(readCatalog(manager, "/api/v1/admin/products?q=" + prefix).path("items").size()).isEqualTo(1);
         }
     }
 

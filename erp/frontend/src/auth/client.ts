@@ -24,7 +24,7 @@ async function authRequest(action: string, init?: RequestInit) {
   }
 }
 
-async function csrfToken() {
+export async function csrfToken() {
   const response = await fetch(ERP_AUTH_PATH + "/csrf", {
     cache: "no-store",
     credentials: "same-origin",

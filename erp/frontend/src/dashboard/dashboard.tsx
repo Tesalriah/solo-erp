@@ -2,10 +2,7 @@
 
 import { useRef, useState } from "react";
 
-const menu = [
-  "운영 현황", "상품 · 거래처", "직원 · 권한", "재고 · 예약", "실사", "발주 · 입고",
-  "출고", "재고 이동", "반품", "통계", "연동 · 감사", "모니터링",
-];
+import { ErpNavigation, erpWorkspaceLayout } from "../app/erp-navigation";
 
 // 실시간 통계 API가 연결되기 전까지 Figma ERP-01의 예시 값을 사용한다.
 const metrics = [
@@ -43,28 +40,8 @@ export function Dashboard() {
   }
 
   return (
-    <div className="grid min-h-0 flex-1 grid-rows-[auto_1fr] md:grid-cols-[148px_minmax(0,1fr)] md:grid-rows-[1fr]">
-      <nav aria-label="ERP 업무 메뉴" className="min-w-0 border-b border-outline bg-white md:border-r md:border-b-0">
-        <ul className="flex gap-0.5 overflow-x-auto px-[9px] py-2 text-xs leading-[18.6px] text-dashboard-menu md:flex-col md:overflow-visible md:py-[17px]">
-          {menu.map((entry, index) => (
-            <li key={entry} className="shrink-0 whitespace-nowrap md:shrink">
-              {index === 0 ? (
-                <a href="/" aria-current="page" className="block rounded-md bg-dashboard-active px-[9px] py-[7px] font-extrabold text-dashboard-active-text outline-brand">
-                  {entry}
-                </a>
-              ) : entry === "통계" ? (
-                <button type="button" onClick={() => showDetail({ kind: "statistics" })} className="w-full rounded-md px-[9px] py-[7px] text-left outline-brand hover:bg-dashboard-active">
-                  {entry}
-                </button>
-              ) : (
-                <span aria-disabled="true" title="업무 화면 연결 준비 중" className="block px-[9px] py-[7px]">
-                  {entry}
-                </span>
-              )}
-            </li>
-          ))}
-        </ul>
-      </nav>
+    <div className={erpWorkspaceLayout}>
+      <ErpNavigation current="home" onStatistics={() => showDetail({ kind: "statistics" })} />
 
       <main className="min-w-0 px-4 pt-[27px] pb-10 sm:px-[25px]">
         <div className="flex items-center justify-between gap-3">
