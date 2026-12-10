@@ -29,6 +29,22 @@ export function CatalogNotice({ error, duplicate, retry }: { error: unknown; dup
   );
 }
 
+export function CatalogPagination({ label, page, hasNext, onPage }: {
+  label: string;
+  page: number;
+  hasNext: boolean;
+  onPage: (page: number) => void;
+}) {
+  if (page === 0 && !hasNext) return null;
+  return (
+    <nav aria-label={label} className="flex items-center gap-[7px] text-xs text-dashboard-menu">
+      <button type="button" className={outlineButton} onClick={() => onPage(page - 1)} disabled={page === 0}>이전</button>
+      <span aria-current="page" className="min-w-12 text-center">{page + 1} 페이지</span>
+      <button type="button" className={outlineButton} onClick={() => onPage(page + 1)} disabled={!hasNext}>다음</button>
+    </nav>
+  );
+}
+
 const won = new Intl.NumberFormat("ko-KR", { style: "currency", currency: "KRW", maximumFractionDigits: 0 });
 
 export function formatWon(value: string) {

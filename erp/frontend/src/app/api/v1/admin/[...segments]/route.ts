@@ -4,7 +4,7 @@ import { ERP_SESSION_COOKIE } from "../../../../../auth/contract";
 import { fetchErp } from "../../../../../auth/server";
 
 type Context = { params: Promise<{ segments: string[] }> };
-const referenceCollections = new Set(["categories", "seasons"]);
+const referenceCollections = new Set(["categories", "seasons", "suppliers"]);
 const numericId = /^[1-9][0-9]{0,18}$/;
 const skuCode = /^[A-Za-z0-9_-]{1,64}$/;
 const queryNames = ["q", "page", "size", "categoryId", "seasonId", "active"];

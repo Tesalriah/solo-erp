@@ -9,7 +9,7 @@ export type Page<T> = {
   hasNext: boolean;
 };
 
-export type ReferenceKind = "categories" | "seasons";
+export type ReferenceKind = "categories" | "seasons" | "suppliers";
 export type Reference = { id: string; code: string; name: string; active: boolean };
 export type Sku = {
   skuId: string;
@@ -87,12 +87,18 @@ export function updateSku(id: string, input: Partial<SkuFields & { active: boole
   return write<Sku>("skus/" + encodeURIComponent(id), "PATCH", input);
 }
 
+export function listReferencePage(kind: ReferenceKind, { q, page, size }: { q?: string; page: number; size: number }, signal: AbortSignal) {
+  const search = new URLSearchParams({ page: String(page), size: String(size) });
+  if (q) search.set("q", q);
+  return request<Page<Reference>>(kind + "?" + search, { signal });
+}
+
 // 선택 상자에 뒷페이지의 카테고리와 시즌도 표시할 수 있도록 명세의 페이지를 순서대로 읽는다.
 export async function listReferences(kind: ReferenceKind, signal: AbortSignal) {
   const items: Reference[] = [];
   let page = 0;
   while (true) {
-    const result = await request<Page<Reference>>(kind + "?size=100&page=" + page, { signal });
+    const result = await listReferencePage(kind, { page, size: 100 }, signal);
     items.push(...result.items);
     if (!result.hasNext) return items;
     page += 1;
