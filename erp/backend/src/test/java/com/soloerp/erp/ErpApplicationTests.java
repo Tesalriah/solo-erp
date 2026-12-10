@@ -372,6 +372,47 @@ class ErpApplicationTests {
         }
     }
 
+    // 거래처의 검색·페이지·저장·감사를 확인하고 규칙에 어긋나는 변경을 거절한다.
+    @Test
+    void managesSuppliersThroughTheCatalogContract() throws Exception {
+        try (var manager = new Browser(); var staff = new Browser()) {
+            var access = catalogManager(manager, "CAT-SUPPLIER");
+            var route = "/api/v1/admin/suppliers";
+            assertError(manager.send("GET", route + "?size=0", null, null), 400, "VALIDATION_FAILED");
+            var first = created(manager, route, access.token(), Map.of("code", "SUP-FABRIC", "name", "A 원단"));
+            var second = created(manager, route, access.token(), Map.of("code", "SUP-BUTTON", "name", "B 부자재"));
+            var firstId = first.path("id").asString();
+            var detail = route + "/" + firstId;
+            assertThat(readCatalog(manager, detail).path("active").asBoolean()).isTrue();
+            assertThat(readCatalog(manager, route + "?q=SUP-FABRIC").path("items").size()).isEqualTo(1);
+            var page = readCatalog(manager, route + "?q=SUP-&size=1");
+            assertThat(page.path("items").get(0).path("id").asString()).isEqualTo(firstId);
+            assertThat(page.path("hasNext").asBoolean()).isTrue();
+            assertThat(readCatalog(manager, route + "?q=SUP-&size=1&page=1").path("items").get(0).path("id").asString())
+                    .isEqualTo(second.path("id").asString());
+
+            assertError(write(manager, "POST", route, access.token(), Map.of("code", "SUP-FABRIC", "name", "중복")),
+                    409, "DUPLICATE_RESOURCE");
+            assertError(write(manager, "POST", route, access.token(), Map.of("code", "잘못된 코드", "name", "거래처")),
+                    400, "VALIDATION_FAILED");
+            assertError(write(manager, "PATCH", detail, access.token(), Map.of("code", "SUP-NEW")),
+                    400, "VALIDATION_FAILED");
+            assertError(write(manager, "PATCH", detail, null, Map.of("active", false)), 403, "CSRF_INVALID");
+            assertThat(login(staff, csrf(staff), "staff", PASSWORD).statusCode()).isEqualTo(200);
+            assertError(write(staff, "PATCH", detail, csrf(staff), Map.of("active", false)), 403, "FORBIDDEN");
+
+            var modified = write(manager, "PATCH", detail, access.token(), Map.of("name", "A 새 원단", "active", false));
+            assertThat(modified.statusCode()).isEqualTo(200);
+            var stored = readCatalog(manager, detail);
+            assertThat(stored.path("name").asString()).isEqualTo("A 새 원단");
+            assertThat(stored.path("code").asString()).isEqualTo("SUP-FABRIC");
+            assertThat(stored.path("active").asBoolean()).isFalse();
+            assertThat(jdbc.sql("""
+                    SELECT operation FROM audit_log WHERE target_type='SUPPLIER' AND target_identifier=:id ORDER BY id
+                    """).param("id", firstId).query(String.class).list()).containsExactly("SUPPLIER_CREATE", "SUPPLIER_UPDATE");
+        }
+    }
+
     // 상품과 SKU 변경을 다시 조회하고, 중복 바코드 실패 시 가격과 감사 기록도 롤백되는지 확인한다.
     @Test
     void managesProductsAndSkusWithoutRewritingIssuedCodes() throws Exception {

@@ -6,7 +6,7 @@ import jakarta.persistence.GenerationType;
 import jakarta.persistence.Id;
 import jakarta.persistence.MappedSuperclass;
 
-/** 카테고리와 시즌이 공유하는 코드 기준정보 매핑이다. */
+/** 카테고리·시즌·거래처가 공유하는 코드 기준정보 매핑이다. */
 @MappedSuperclass
 public abstract class ReferenceCode {
     @Id
