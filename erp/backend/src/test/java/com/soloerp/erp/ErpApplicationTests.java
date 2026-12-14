@@ -460,6 +460,42 @@ class ErpApplicationTests {
             assertError(operator.send("GET", route + "/INV-LOC-A/NO-STOCK", null, null), 404, "NOT_FOUND");
             assertError(operator.send("GET", route + "?locationId=INV-LOC-B", null, null), 403, "FORBIDDEN");
 
+            // 이력은 담당 장소·SKU·참조와 양끝 시각으로 좁히고 저장한 변경 전후 수량을 반환한다.
+            jdbc.sql("""
+                    INSERT INTO inventory_history (inventory_id,event_type,reference_id,occurred_at,
+                        on_hand_before,on_hand_after,reserved_before,reserved_after,defective_before,defective_after)
+                    SELECT i.id,'RESERVATION_CREATE',events.reference,events.occurred_at,
+                        12,12,2,4,3,3 FROM inventory i JOIN location l ON l.id=i.location_id
+                    JOIN product_variant v ON v.id=i.product_variant_id JOIN (
+                        SELECT 'INV-EVENT-OLD' AS reference, CAST('2026-05-01 00:00:00.000000' AS DATETIME(6)) AS occurred_at
+                        UNION ALL SELECT 'INV-EVENT-NOW',CAST('2026-05-01 00:00:00.000001' AS DATETIME(6))
+                    ) events
+                    WHERE v.sku_code IN ('INV-SKU-A','INV-SKU-B') AND l.code IN ('INV-LOC-A','INV-LOC-B')
+                    """).update();
+            var history = "/api/v1/admin/inventory-history";
+            assertError(anonymous.send("GET", history, null, null), 401, "UNAUTHENTICATED");
+            assertError(staff.send("GET", history, null, null), 403, "FORBIDDEN");
+            assertError(operator.send("GET", history + "?locationId=INV-LOC-B", null, null), 403, "FORBIDDEN");
+            assertError(operator.send("GET", history + "?from=2026-05-01T00:00:00", null, null), 400, "VALIDATION_FAILED");
+            assertError(operator.send("GET", history + "?from=2026-05-02T00:00:00Z&to=2026-05-01T00:00:00Z", null, null),
+                    400, "VALIDATION_FAILED");
+            var events = readCatalog(operator, history + "?skuId=INV-SKU-A&size=1");
+            assertThat(events.path("hasNext").asBoolean()).isTrue();
+            var latestEvent = events.path("items").get(0);
+            assertThat(latestEvent.path("eventId").asString()).matches("[0-9]+");
+            assertThat(latestEvent.path("referenceId").asString()).isEqualTo("INV-EVENT-NOW");
+            assertThat(latestEvent.path("locationId").asString()).isEqualTo("INV-LOC-A");
+            assertThat(latestEvent.path("before").path("reserved").asInt()).isEqualTo(2);
+            assertThat(latestEvent.path("after").path("reserved").asInt()).isEqualTo(4);
+            assertThat(latestEvent.path("after").path("onHand").asInt()).isEqualTo(12);
+            assertThat(latestEvent.path("after").path("defective").asInt()).isEqualTo(3);
+            var filtered = readCatalog(operator, history + "?skuId=INV-SKU-A&referenceId=INV-EVENT-NOW"
+                    + "&from=2026-05-01T09:00:00.0000005%2B09:00&to=2026-05-01T00:00:00.000001Z").path("items");
+            assertThat(filtered.size()).isEqualTo(1);
+            assertThat(filtered.get(0).path("occurredAt").asString()).isEqualTo("2026-05-01T00:00:00.000001Z");
+            assertThat(readCatalog(operator, history + "?referenceId=INV-EVENT-OLD&from=2026-05-01T00:00:00.000001Z")
+                    .path("items").size()).isZero();
+
             // 기준 변경은 가용수량을 바꾸지 않는다. 같은 값 반복과 거절 요청은 추가 감사를 남기지 않는다.
             var updatePath = route + "/INV-LOC-A/INV-SKU-A/safety-stock";
             var operatorToken = csrf(operator);
