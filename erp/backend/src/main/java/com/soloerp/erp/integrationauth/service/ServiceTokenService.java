@@ -51,7 +51,7 @@ public class ServiceTokenService {
             if (requested.isEmpty() || !allowed.containsAll(requested)) {
                 throw new RequestError("invalid_scope");
             }
-            String value = tokens.issue(client.clientId(), requested, clients.locations(client.id()));
+            String value = tokens.issue(client.clientId(), requested, clients.locations(client.id()), client.sourceSystem());
             return new ServiceTokenResponse(value, "Bearer", ServiceJwtTokens.LIFETIME_SECONDS, String.join(" ", requested));
         } catch (DataAccessException | JwtEncodingException error) {
             throw new ApiProblem(HttpStatus.SERVICE_UNAVAILABLE, "SERVICE_UNAVAILABLE", "서비스 토큰을 발급할 수 없습니다.");

@@ -14,14 +14,14 @@ public class ServiceClientRepository {
         this.jdbc = jdbc;
     }
 
-    public record Client(long id, String clientId, String secretHash, boolean active) {
+    public record Client(long id, String clientId, String secretHash, boolean active, String sourceSystem) {
     }
 
     public Optional<Client> find(String clientId) {
         return jdbc.sql("""
-                SELECT id, client_id, secret_hash, active FROM integration_client WHERE client_id = :clientId
+                SELECT id, client_id, secret_hash, active, source_system FROM integration_client WHERE client_id = :clientId
                 """).param("clientId", clientId).query((row, index) -> new Client(
-                row.getLong("id"), row.getString("client_id"), row.getString("secret_hash"), row.getBoolean("active")))
+                row.getLong("id"), row.getString("client_id"), row.getString("secret_hash"), row.getBoolean("active"), row.getString("source_system")))
                 .optional();
     }
 

@@ -82,6 +82,10 @@ public class ServiceJwtTokens implements JwtDecoder {
     }
 
     public String issue(String clientId, List<String> scopes, List<String> locations) {
+        return issue(clientId, scopes, locations, null);
+    }
+
+    public String issue(String clientId, List<String> scopes, List<String> locations, String sourceSystem) {
         if (encoder == null) {
             throw new ApiProblem(HttpStatus.SERVICE_UNAVAILABLE, "SERVICE_UNAVAILABLE", "서비스 토큰 발급 설정이 필요합니다.");
         }
@@ -89,9 +93,12 @@ public class ServiceJwtTokens implements JwtDecoder {
         var claims = JwtClaimsSet.builder().issuer(issuer).subject(clientId).audience(List.of(AUDIENCE))
                 .issuedAt(now).expiresAt(now.plusSeconds(LIFETIME_SECONDS))
                 .id(UUID.randomUUID().toString()).claim("client_id", clientId)
-                .claim("scope", String.join(" ", scopes)).claim("locations", locations).build();
+                .claim("scope", String.join(" ", scopes)).claim("locations", locations);
+        if (sourceSystem != null) {
+            claims.claim("source_system", sourceSystem);
+        }
         return encoder.encode(JwtEncoderParameters.from(
-                JwsHeader.with(SignatureAlgorithm.RS256).type(TOKEN_TYPE).build(), claims)).getTokenValue();
+                JwsHeader.with(SignatureAlgorithm.RS256).type(TOKEN_TYPE).build(), claims.build())).getTokenValue();
     }
 
     @Override

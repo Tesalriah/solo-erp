@@ -24,6 +24,7 @@ import java.util.concurrent.Executors;
 
 import com.soloerp.erp.employee.service.EmployeeAdministration;
 import com.soloerp.erp.integrationauth.security.ServiceJwtTokens;
+import com.soloerp.erp.reservation.service.ChannelReservations;
 
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -91,6 +92,9 @@ class ErpApplicationTests {
 
     @Autowired
     ServiceJwtTokens serviceJwtTokens;
+
+    @Autowired
+    ChannelReservations reservations;
 
     // 테스트 데이터는 Flyway로 초기화한 전용 MySQL 컨테이너에만 저장한다.
     @DynamicPropertySource
@@ -747,6 +751,120 @@ class ErpApplicationTests {
     }
 
     private record CatalogAccess(String employeeId, String token) {
+    }
+
+    // 원자적 다품목 예약, 중복 요청, 채널 범위, 해제, 만료와 재고 이력을 실제 MySQL에서 확인한다.
+    @Test
+    void reservesAndReleasesChannelInventoryAtomically() throws Exception {
+        jdbc.sql("INSERT INTO location (code,name,type) VALUES ('RSV-WH','예약 물류센터','WAREHOUSE')").update();
+        jdbc.sql("INSERT INTO category (code,name) VALUES ('RSV-CAT','예약 검증 분류')").update();
+        jdbc.sql("""
+                INSERT INTO product (name,category_id) SELECT '예약 검증 상품',id FROM category WHERE code='RSV-CAT'
+                """).update();
+        jdbc.sql("""
+                INSERT INTO product_variant (product_id,sku_code,color,size,purchase_cost,base_price)
+                SELECT id,'RSV-SKU-A','블랙','M',1000,2000 FROM product WHERE name='예약 검증 상품'
+                """).update();
+        jdbc.sql("""
+                INSERT INTO product_variant (product_id,sku_code,color,size,purchase_cost,base_price)
+                SELECT id,'RSV-SKU-B','화이트','M',1000,2000 FROM product WHERE name='예약 검증 상품'
+                """).update();
+        jdbc.sql("""
+                INSERT INTO inventory (product_variant_id,location_id,on_hand_quantity)
+                SELECT v.id,l.id,CASE WHEN v.sku_code='RSV-SKU-A' THEN 5 ELSE 1 END
+                FROM product_variant v CROSS JOIN location l
+                WHERE v.sku_code IN ('RSV-SKU-A','RSV-SKU-B') AND l.code='RSV-WH'
+                """).update();
+        var scopes = List.of("reservations:read", "reservations:write");
+        var token = serviceJwtTokens.issue("shop-rsv", scopes, List.of("RSV-WH"), "SHOP");
+        var otherChannel = serviceJwtTokens.issue("pos-rsv", scopes, List.of("RSV-WH"), "POS");
+        var otherPlace = serviceJwtTokens.issue("shop-other", scopes, List.of("HQ"), "SHOP");
+        var readOnly = serviceJwtTokens.issue("shop-read", List.of("reservations:read"), List.of("RSV-WH"), "SHOP");
+        String route = "/api/v1/inventory-reservations";
+
+        try (var client = HttpClient.newHttpClient(); var calls = Executors.newVirtualThreadPerTaskExecutor()) {
+            var twoItems = Map.of("reservationRequestId", "REQ-FAIL", "externalTransactionId", "ORDER-FAIL",
+                    "locationId", "RSV-WH", "items", List.of(Map.of("skuId", "RSV-SKU-A", "quantity", 2),
+                            Map.of("skuId", "RSV-SKU-B", "quantity", 2)));
+            assertError(reservationRequest(client, "POST", route, token, "rollback", twoItems), 409, "INSUFFICIENT_STOCK");
+            assertThat(reserved("RSV-SKU-A")).isZero();
+            assertThat(reserved("RSV-SKU-B")).isZero();
+            assertError(reservationRequest(client, "POST", route, readOnly, "scope-test", twoItems), 403, "FORBIDDEN");
+            assertError(reservationRequest(client, "POST", route, otherPlace, "place-test", twoItems), 403, "FORBIDDEN");
+            assertError(reservationRequest(client, "POST", route, otherChannel, "type-test", twoItems), 403, "FORBIDDEN");
+            assertError(reservationRequest(client, "POST", route, token, null, twoItems), 400, "VALIDATION_FAILED");
+
+            var normal = reserve("REQ-1", "ORDER-1", "RSV-SKU-A", 2);
+            var create = reservationRequest(client, "POST", route, token, "first", normal);
+            assertThat(create.statusCode()).isEqualTo(201);
+            var body = body(create);
+            var code = body.path("reservationId").asString();
+            assertThat(body.path("reservationRequestId").asString()).isEqualTo("REQ-1");
+            assertThat(Duration.between(Instant.parse(body.path("createdAt").asString()), Instant.parse(body.path("expiresAt").asString())))
+                    .isEqualTo(Duration.ofMinutes(10));
+            assertThat(body(reservationRequest(client, "POST", route, token, "first", normal))
+                    .path("reservationId").asString()).isEqualTo(code);
+            assertThat(body(reservationRequest(client, "POST", route, token, "another-key", normal))
+                    .path("reservationId").asString()).isEqualTo(code);
+            assertThat(reserved("RSV-SKU-A")).isEqualTo(2);
+            assertError(reservationRequest(client, "POST", route, token, "first", reserve("REQ-1", "ORDER-1", "RSV-SKU-A", 3)),
+                    409, "IDEMPOTENCY_CONFLICT");
+            assertError(reservationRequest(client, "POST", route, token, "live-order", reserve("REQ-OTHER", "ORDER-1", "RSV-SKU-A", 1)),
+                    409, "STATE_CONFLICT");
+            assertThat(body(channelGet(client, route + "?externalTransactionId=ORDER-1", token)).path("items").size())
+                    .isEqualTo(1);
+            assertError(channelGet(client, route + "/" + code, otherChannel), 404, "NOT_FOUND");
+            assertError(channelGet(client, route + "/" + code, otherPlace), 403, "FORBIDDEN");
+            assertThat(reservationRequest(client, "DELETE", route + "/" + code, token, "release", null).statusCode()).isEqualTo(204);
+            assertThat(reservationRequest(client, "DELETE", route + "/" + code, token, "release", null).statusCode()).isEqualTo(204);
+            assertThat(reserved("RSV-SKU-A")).isZero();
+            assertThat(body(channelGet(client, route + "/" + code, token)).path("status").asString()).isEqualTo("RELEASED");
+
+            var first = calls.submit(() -> reservationRequest(client, "POST", route, token, "parallel-1",
+                    reserve("REQ-P1", "ORDER-P1", "RSV-SKU-A", 4)).statusCode());
+            var second = calls.submit(() -> reservationRequest(client, "POST", route, token, "parallel-2",
+                    reserve("REQ-P2", "ORDER-P2", "RSV-SKU-A", 4)).statusCode());
+            assertThat(List.of(first.get(), second.get())).containsExactlyInAnyOrder(201, 409);
+            assertThat(reserved("RSV-SKU-A")).isEqualTo(4);
+
+            var expiring = reservationRequest(client, "POST", route, token, "expired", reserve("REQ-EXP", "ORDER-EXP", "RSV-SKU-B", 1));
+            assertThat(expiring.statusCode()).isEqualTo(201);
+            String expiredCode = body(expiring).path("reservationId").asString();
+            jdbc.sql("UPDATE inventory_reservation SET expires_at=UTC_TIMESTAMP(6)-INTERVAL 1 SECOND WHERE reservation_code=:code")
+                    .param("code", expiredCode).update();
+            reservations.expireShop(expiredCode);
+            reservations.expireShop(expiredCode);
+            assertThat(body(channelGet(client, route + "/" + expiredCode, token)).path("status").asString()).isEqualTo("EXPIRED");
+            assertThat(reserved("RSV-SKU-B")).isZero();
+            assertThat(jdbc.sql("SELECT COUNT(*) FROM inventory_history WHERE reference_id=:code")
+                    .param("code", expiredCode).query(Long.class).single()).isEqualTo(2L);
+        }
+    }
+
+    private Map<String, ?> reserve(String request, String order, String sku, int quantity) {
+        return Map.of("reservationRequestId", request, "externalTransactionId", order, "locationId", "RSV-WH",
+                "items", List.of(Map.of("skuId", sku, "quantity", quantity)));
+    }
+
+    private int reserved(String sku) {
+        return jdbc.sql("""
+                SELECT i.reserved_quantity FROM inventory i JOIN product_variant v ON v.id=i.product_variant_id
+                WHERE v.sku_code=:sku
+                """).param("sku", sku).query(Integer.class).single();
+    }
+
+    private HttpResponse<String> reservationRequest(HttpClient client, String method, String path, String token,
+                                                    String key, Map<String, ?> data) throws Exception {
+        var request = HttpRequest.newBuilder(uri(path)).header("Authorization", "Bearer " + token);
+        if (key != null) {
+            request.header("Idempotency-Key", key);
+        }
+        var body = HttpRequest.BodyPublishers.noBody();
+        if (data != null) {
+            request.header("Content-Type", "application/json");
+            body = HttpRequest.BodyPublishers.ofString(json.writeValueAsString(data));
+        }
+        return client.send(request.method(method, body).build(), HttpResponse.BodyHandlers.ofString());
     }
 
     // 채널 조회에서 JWT scope·장소, 판매 상태와 예약 보류의 공개 범위를 검증한다.
