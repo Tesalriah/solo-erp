@@ -895,6 +895,162 @@ class ErpApplicationTests {
         }
     }
 
+    // Shop은 결제 후 예약을 유지하고 POS는 같은 커밋에서 보유·예약 수량을 함께 차감한다.
+    @Test
+    void confirmsChannelSalesAndRecoversTheSameTransaction() throws Exception {
+        jdbc.sql("""
+                INSERT INTO location (code,name,type) VALUES
+                    ('SALE-WH','판매 물류센터','WAREHOUSE'),('SALE-STORE','판매 매장','STORE')
+                """).update();
+        jdbc.sql("INSERT INTO category (code,name) VALUES ('SALE-CAT','판매 검증 분류')").update();
+        jdbc.sql("""
+                INSERT INTO product (name,category_id) SELECT '판매 검증 상품',id FROM category WHERE code='SALE-CAT'
+                """).update();
+        jdbc.sql("""
+                INSERT INTO product_variant (product_id,sku_code,color,size,purchase_cost,base_price)
+                SELECT p.id,sku.code,'네이비','M',1000,2000 FROM product p
+                CROSS JOIN (SELECT 'SALE-SKU-A' AS code UNION ALL SELECT 'SALE-SKU-B') sku
+                WHERE p.name='판매 검증 상품'
+                """).update();
+        jdbc.sql("""
+                INSERT INTO inventory (product_variant_id,location_id,on_hand_quantity)
+                SELECT v.id, l.id, 20 FROM product_variant v CROSS JOIN location l
+                WHERE v.sku_code IN ('SALE-SKU-A','SALE-SKU-B') AND l.code IN ('SALE-WH','SALE-STORE')
+                """).update();
+
+        var scopes = List.of("sales:read", "sales:write", "reservations:read", "reservations:write");
+        var shop = serviceJwtTokens.issue("shop-sales", scopes, List.of("SALE-WH"), "SHOP");
+        var pos = serviceJwtTokens.issue("pos-sales", scopes, List.of("SALE-STORE"), "POS");
+        var wrongPlace = serviceJwtTokens.issue("shop-sales-other", scopes, List.of("HQ"), "SHOP");
+        var readOnly = serviceJwtTokens.issue("shop-sales-read", List.of("sales:read"), List.of("SALE-WH"), "SHOP");
+        String saleRoute = "/api/v1/sales";
+        String reservationsRoute = "/api/v1/inventory-reservations";
+
+        try (var client = HttpClient.newHttpClient(); var calls = Executors.newVirtualThreadPerTaskExecutor()) {
+            String online = saleReservation(client, shop, "ONLINE-ORDER", "SALE-WH");
+            var items = List.of(saleLine("ITEM-1", "SALE-SKU-A", 1), saleLine("ITEM-2", "SALE-SKU-A", 1),
+                    saleLine("ITEM-3", "SALE-SKU-B", 3));
+            var onlineInput = saleRequest("ONLINE-ORDER", online, "SALE-WH", items);
+            assertError(reservationRequest(client, "POST", saleRoute, readOnly, "sale-reader", onlineInput),
+                    403, "FORBIDDEN");
+            assertError(reservationRequest(client, "POST", saleRoute, wrongPlace, "sale-location", onlineInput),
+                    403, "FORBIDDEN");
+            assertError(reservationRequest(client, "POST", saleRoute, shop, "sale-quantity",
+                    saleRequest("ONLINE-ORDER", online, "SALE-WH", items.subList(0, 2))), 409, "STATE_CONFLICT");
+
+            var confirmed = reservationRequest(client, "POST", saleRoute, shop, "online-first", onlineInput);
+            assertThat(confirmed.statusCode()).isEqualTo(201);
+            var onlineSale = body(confirmed);
+            var onlineId = onlineSale.path("saleId").asString();
+            assertThat(onlineSale.path("status").asString()).isEqualTo("CONFIRMED");
+            assertThat(onlineSale.path("recognizedAt").isNull()).isTrue();
+            assertThat(onlineSale.path("shippedAt").isNull()).isTrue();
+            var reversed = saleRequest("ONLINE-ORDER", online, "SALE-WH", items.reversed());
+            assertThat(body(reservationRequest(client, "POST", saleRoute, shop, "online-first", reversed))
+                    .path("saleId").asString()).isEqualTo(onlineId);
+            assertThat(body(reservationRequest(client, "POST", saleRoute, shop, "online-recover", onlineInput))
+                    .path("saleId").asString()).isEqualTo(onlineId);
+            assertError(reservationRequest(client, "POST", saleRoute, shop, "online-first",
+                    saleRequest("OTHER", online, "SALE-WH", items)), 409, "IDEMPOTENCY_CONFLICT");
+            assertThat(body(channelGet(client, saleRoute + "?externalTransactionId=ONLINE-ORDER", readOnly))
+                    .path("items").get(0).path("saleId").asString()).isEqualTo(onlineId);
+            assertError(channelGet(client, saleRoute + "/" + onlineId, pos), 404, "NOT_FOUND");
+            assertError(channelGet(client, saleRoute + "/" + onlineId, wrongPlace), 404, "NOT_FOUND");
+            assertError(channelGet(client, saleRoute + "?externalTransactionId=ONLINE-ORDER&sourceSystem=POS", shop),
+                    403, "FORBIDDEN");
+            assertThat(saleStock("SALE-WH", "SALE-SKU-A")).containsExactly(20, 2);
+
+            // 결제된 예약은 기한이 지나도 출고 대기 상태를 유지하며 기존 해제 경로로 취소가 가능하다.
+            forceSaleExpiry(online);
+            reservations.expireShop(online);
+            assertThat(body(channelGet(client, reservationsRoute + "/" + online, shop)).path("status").asString())
+                    .isEqualTo("CONFIRMED");
+            assertThat(reservationRequest(client, "DELETE", reservationsRoute + "/" + online, shop, "online-cancel", null)
+                    .statusCode()).isEqualTo(204);
+            assertThat(body(channelGet(client, saleRoute + "/" + onlineId, shop)).path("status").asString()).isEqualTo("CANCELLED");
+            assertThat(saleStock("SALE-WH", "SALE-SKU-A")).containsExactly(20, 0);
+
+            String expired = saleReservation(client, shop, "EXPIRED-ORDER", "SALE-WH");
+            forceSaleExpiry(expired);
+            assertError(reservationRequest(client, "POST", saleRoute, shop, "expired-sale",
+                    saleRequest("EXPIRED-ORDER", expired, "SALE-WH", items)), 409, "RESERVATION_EXPIRED");
+            assertThat(body(channelGet(client, saleRoute + "?externalTransactionId=EXPIRED-ORDER", shop))
+                    .path("items").size()).isZero();
+
+            String inStore = saleReservation(client, pos, "STORE-ORDER", "SALE-STORE");
+            var storeInput = saleRequest("STORE-ORDER", inStore, "SALE-STORE", items);
+            // 두 번째 SKU 차감이 실패해도 앞서 차감한 SKU와 판매 스냅샷을 함께 롤백한다.
+            jdbc.sql("""
+                    UPDATE inventory i JOIN product_variant v ON v.id=i.product_variant_id
+                    JOIN location l ON l.id=i.location_id SET i.reserved_quantity=0
+                    WHERE l.code='SALE-STORE' AND v.sku_code='SALE-SKU-B'
+                    """).update();
+            assertError(reservationRequest(client, "POST", saleRoute, pos, "pos-first", storeInput), 409, "STATE_CONFLICT");
+            assertThat(saleStock("SALE-STORE", "SALE-SKU-A")).containsExactly(20, 2);
+            assertThat(body(channelGet(client, saleRoute + "?externalTransactionId=STORE-ORDER", pos))
+                    .path("items").size()).isZero();
+            jdbc.sql("""
+                    UPDATE inventory i JOIN product_variant v ON v.id=i.product_variant_id
+                    JOIN location l ON l.id=i.location_id SET i.reserved_quantity=3
+                    WHERE l.code='SALE-STORE' AND v.sku_code='SALE-SKU-B'
+                    """).update();
+            var first = calls.submit(() -> reservationRequest(client, "POST", saleRoute, pos, "pos-first", storeInput));
+            var second = calls.submit(() -> reservationRequest(client, "POST", saleRoute, pos, "pos-again", storeInput));
+            var posResponse = first.get();
+            var posRetry = second.get();
+            assertThat(List.of(posResponse.statusCode(), posRetry.statusCode())).containsExactly(201, 201);
+            var sale = body(posResponse);
+            var saleId = sale.path("saleId").asString();
+            assertThat(body(posRetry).path("saleId").asString()).isEqualTo(saleId);
+            assertThat(sale.path("status").asString()).isEqualTo("COMPLETED");
+            assertThat(sale.path("recognizedAt").asString()).isEqualTo(sale.path("confirmedAt").asString());
+            assertThat(sale.path("items").get(0).path("paidAmount").asString()).isEqualTo("1900");
+            assertThat(saleStock("SALE-STORE", "SALE-SKU-A")).containsExactly(18, 0);
+            assertThat(saleStock("SALE-STORE", "SALE-SKU-B")).containsExactly(17, 0);
+            assertThat(body(channelGet(client, reservationsRoute + "/" + inStore, pos)).path("status").asString())
+                    .isEqualTo("CONSUMED");
+            assertError(reservationRequest(client, "DELETE", reservationsRoute + "/" + inStore, pos, "pos-cancel", null),
+                    409, "STATE_CONFLICT");
+            assertThat(jdbc.sql("""
+                    SELECT COUNT(*) FROM inventory_history
+                    WHERE reference_id=:id AND on_hand_before-on_hand_after=reserved_before-reserved_after
+                    """).param("id", saleId).query(Long.class).single()).isEqualTo(2L);
+        }
+    }
+
+    private String saleReservation(HttpClient client, String token, String order, String location) throws Exception {
+        var result = reservationRequest(client, "POST", "/api/v1/inventory-reservations", token, order,
+                Map.of("reservationRequestId", "REQ-" + order, "externalTransactionId", order, "locationId", location,
+                        "items", List.of(Map.of("skuId", "SALE-SKU-A", "quantity", 2),
+                                Map.of("skuId", "SALE-SKU-B", "quantity", 3))));
+        assertThat(result.statusCode()).isEqualTo(201);
+        return body(result).path("reservationId").asString();
+    }
+
+    private Map<String, ?> saleRequest(String order, String reservation, String location, List<Map<String, ?>> items) {
+        return Map.of("externalTransactionId", order, "reservationId", reservation, "locationId", location,
+                "paymentId", "PAY-TEST", "paidAt", "2026-03-01T13:00:00+09:00", "items", items);
+    }
+
+    private Map<String, ?> saleLine(String id, String sku, int quantity) {
+        return Map.of("externalItemId", id, "skuId", sku, "productName", "판매 검증", "quantity", quantity,
+                "unitPrice", "2000", "discountAmount", "100", "paidAmount", Long.toString(2000L * quantity - 100));
+    }
+
+    private List<Integer> saleStock(String location, String sku) {
+        return jdbc.sql("""
+                SELECT i.on_hand_quantity,i.reserved_quantity FROM inventory i
+                JOIN location l ON l.id=i.location_id JOIN product_variant v ON v.id=i.product_variant_id
+                WHERE l.code=:location AND v.sku_code=:sku
+                """).param("location", location).param("sku", sku)
+                .query((row, index) -> List.of(row.getInt(1), row.getInt(2))).single();
+    }
+
+    private void forceSaleExpiry(String code) {
+        jdbc.sql("UPDATE inventory_reservation SET expires_at=UTC_TIMESTAMP(6)-INTERVAL 1 SECOND WHERE reservation_code=:code")
+                .param("code", code).update();
+    }
+
     private Map<String, ?> reserve(String request, String order, String sku, int quantity) {
         return Map.of("reservationRequestId", request, "externalTransactionId", order, "locationId", "RSV-WH",
                 "items", List.of(Map.of("skuId", sku, "quantity", quantity)));
