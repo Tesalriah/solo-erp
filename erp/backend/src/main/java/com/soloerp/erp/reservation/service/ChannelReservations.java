@@ -12,6 +12,7 @@ import com.soloerp.erp.catalog.dto.CatalogInput;
 import com.soloerp.erp.catalog.dto.CatalogInput.Search;
 import com.soloerp.erp.catalog.dto.CatalogResponse.Page;
 import com.soloerp.erp.integrationauth.security.ChannelAccess;
+import com.soloerp.erp.inventory.repository.StockHistoryRepository;
 import com.soloerp.erp.inventory.service.InventoryWrites;
 import com.soloerp.erp.reservation.dto.ReservationRequest;
 import com.soloerp.erp.reservation.dto.ReservationResponse;
@@ -31,14 +32,16 @@ public class ChannelReservations {
     private static final String CREATE = "RESERVATION_CREATE";
     private static final String RELEASE = "RESERVATION_RELEASE";
     private final OperationMemos memos;
+    private final StockHistoryRepository history;
     private final ReservationRepository repo;
     private final ObjectMapper json;
     private final ReservationViews views;
     private final InventoryWrites writes;
 
-    ChannelReservations(ReservationRepository repo, ObjectMapper json, InventoryWrites writes, ReservationViews views, OperationMemos memos) {
+    ChannelReservations(ReservationRepository repo, ObjectMapper json, InventoryWrites writes, ReservationViews views, OperationMemos memos, StockHistoryRepository history) {
         this.repo = repo;
         this.memos = memos;
+        this.history = history;
         this.json = json;
         this.views = views;
         this.writes = writes;
@@ -108,7 +111,7 @@ public class ChannelReservations {
                 throw new ApiProblem(HttpStatus.CONFLICT, failure, "요청한 상품을 예약할 수 없습니다.");
             }
             repo.addLine(row.id(), candidate.inventoryId(), quantity);
-            repo.history(candidate.inventoryId(), "RESERVATION_CREATE", row.code(), quantity);
+            history.record(candidate.inventoryId(), "RESERVATION_CREATE", row.code(), quantity);
         }
     }
 
@@ -168,7 +171,7 @@ public class ChannelReservations {
             if (!repo.release(line.inventoryId(), line.quantity())) {
                 throw new ApiProblem(HttpStatus.CONFLICT, "STATE_CONFLICT", "예약 수량 상태를 확인해 주세요.");
             }
-            repo.history(line.inventoryId(), "RESERVATION_" + status, row.code(), -line.quantity());
+            history.record(line.inventoryId(), "RESERVATION_" + status, row.code(), -line.quantity());
         }
         repo.changeStatus(row.id(), status);
     }

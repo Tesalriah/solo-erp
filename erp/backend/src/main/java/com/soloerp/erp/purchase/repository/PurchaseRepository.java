@@ -108,6 +108,33 @@ public class PurchaseRepository {
                 .param("employee", approved ? employee : null).param("approved", approved).param("reason", reason).update();
     }
 
+    public record ReceiptTarget(long itemId, long variantId) {
+    }
+
+    // 같은 SKU 순서로 재고를 잠그면 서로 다른 발주가 겹쳐도 역순 갱신을 피할 수 있다.
+    public List<ReceiptTarget> receiptTargets(long orderId, List<Long> itemIds) {
+        return jdbc.sql("""
+                SELECT id,product_variant_id FROM purchase_order_item
+                WHERE purchase_order_id=:purchase AND id IN (:items)
+                ORDER BY product_variant_id,id
+                """).param("purchase", orderId).param("items", itemIds)
+                .query((r, index) -> new ReceiptTarget(r.getLong("id"), r.getLong("product_variant_id"))).list();
+    }
+
+    public boolean receiveItem(long itemId, int quantity) {
+        return jdbc.sql("""
+                UPDATE purchase_order_item SET received_quantity=received_quantity+:quantity
+                WHERE id=:id AND ordered_quantity-received_quantity-cancelled_quantity>=:quantity
+                """).param("id", itemId).param("quantity", quantity).update() == 1;
+    }
+
+    public boolean hasRemaining(long orderId) {
+        return jdbc.sql("""
+                SELECT EXISTS (SELECT 1 FROM purchase_order_item
+                               WHERE purchase_order_id=:purchase AND ordered_quantity>received_quantity+cancelled_quantity)
+                """).param("purchase", orderId).query(Boolean.class).single();
+    }
+
     // 입고 누계와 입고 행은 유지하고 현재 미입고 수량만 취소한다.
     public int cancelRemaining(long id) {
         return jdbc.sql("""

@@ -1400,6 +1400,115 @@ class ErpApplicationTests {
     }
 
 
+    // 실제 입고·발주·재고를 확인하고 취소와 전량 입고가 경합해도 잔량을 중복 반영하지 않음을 검증한다.
+    @Test
+    void receivesWholeOrPartialPurchaseOrdersAndSerializesCancellation() throws Exception {
+        jdbc.sql("""
+                INSERT INTO location (code,name,type) VALUES
+                    ('REC-WH','입고 검증 창고','WAREHOUSE'),('REC-OTHER','다른 입고 창고','WAREHOUSE')
+                """).update();
+        jdbc.sql("INSERT INTO supplier (code,name) VALUES ('REC-SUP','입고 검증 거래처')").update();
+        jdbc.sql("INSERT INTO category (code,name) VALUES ('REC-CAT','입고 검증 분류')").update();
+        jdbc.sql("""
+                INSERT INTO product (name,category_id) SELECT '입고 검증 상품',id FROM category WHERE code='REC-CAT'
+                """).update();
+        jdbc.sql("""
+                INSERT INTO product_variant (product_id,sku_code,color,size,purchase_cost,base_price)
+                SELECT p.id,sku.code,'네이비','M',300,500 FROM product p
+                CROSS JOIN (SELECT 'REC-SKU-A' AS code UNION ALL SELECT 'REC-SKU-B') sku
+                WHERE p.name='입고 검증 상품' ORDER BY sku.code
+                """).update();
+
+        try (var admin = new Browser(); var worker = new Browser(); var member = new Browser();
+             var calls = Executors.newVirtualThreadPerTaskExecutor()) {
+            String adminToken = loginAdmin(admin);
+            var staff = created(admin, ADMIN_PATH, adminToken,
+                    Map.of("employeeCode", "REC-WORKER", "name", "입고 담당자", "locationId", "REC-WH"));
+            String employeeId = staff.path("id").asString();
+            String employeePath = ADMIN_PATH + "/" + employeeId;
+            assertThat(write(admin, "POST", employeePath + "/account", adminToken,
+                    Map.of("loginId", "receipt-worker", "password", PASSWORD)).statusCode()).isEqualTo(201);
+            var roles = jdbc.sql("""
+                    SELECT id FROM `role` WHERE code IN ('PURCHASE_OPERATOR','INVENTORY_OPERATOR')
+                    """).query(Long.class).list().stream().map(Object::toString).toList();
+            assertThat(write(admin, "PUT", employeePath + "/roles", adminToken, Map.of("roleIds", roles)).statusCode()).isEqualTo(200);
+            assertThat(login(worker, csrf(worker), "receipt-worker", PASSWORD).statusCode()).isEqualTo(200);
+            assertThat(login(member, csrf(member), "staff", PASSWORD).statusCode()).isEqualTo(200);
+            String staffToken = csrf(worker);
+            jdbc.sql("""
+                    INSERT INTO purchase_order (order_number,supplier_id,status,requested_at,requested_by_employee_id)
+                    SELECT orders.code,s.id,'CONFIRMED',UTC_TIMESTAMP(6),:employee FROM supplier s
+                    CROSS JOIN (SELECT 'PO-REC-RACE' AS code UNION ALL SELECT 'PO-REC-FULL') orders WHERE s.code='REC-SUP'
+                    """).param("employee", Long.parseLong(employeeId)).update();
+            jdbc.sql("""
+                    INSERT INTO purchase_order_item (purchase_order_id,product_variant_id,ordered_quantity,unit_cost)
+                    SELECT o.id,v.id,IF(o.order_number='PO-REC-FULL',1,10),300
+                    FROM purchase_order o CROSS JOIN product_variant v
+                    WHERE (o.order_number='PO-REC-RACE' AND v.sku_code IN ('REC-SKU-A','REC-SKU-B'))
+                       OR (o.order_number='PO-REC-FULL' AND v.sku_code='REC-SKU-A')
+                    """).update();
+            var items = jdbc.sql("""
+                    SELECT i.id FROM purchase_order_item i JOIN purchase_order o ON o.id=i.purchase_order_id
+                    JOIN product_variant v ON v.id=i.product_variant_id WHERE o.order_number='PO-REC-RACE' ORDER BY v.sku_code
+                    """).query(Long.class).list().stream().map(Object::toString).toList();
+
+            var valid = receiptPayload("REQ-REC-ONE", "PO-REC-RACE", "REC-WH", items, List.of(4, 2));
+            assertError(worker.send("POST", "/api/v1/receipts", null, valid, "receipt-csrf"), 403, "CSRF_INVALID");
+            assertError(member.send("POST", "/api/v1/receipts", csrf(member), valid, "receipt-member"), 403, "FORBIDDEN");
+            assertError(worker.send("POST", "/api/v1/receipts", staffToken,
+                    receiptPayload("REQ-REC-OTHER", "PO-REC-RACE", "REC-OTHER", items, List.of(4, 2)), "receipt-other"),
+                    403, "FORBIDDEN");
+            assertError(worker.send("POST", "/api/v1/receipts", staffToken,
+                    receiptPayload("REQ-REC-EXCESS", "PO-REC-RACE", "REC-WH", items, List.of(4, 11)), "receipt-excess"),
+                    409, "STATE_CONFLICT");
+            assertThat(readCatalog(worker, "/api/v1/receipts?purchaseOrderId=PO-REC-RACE").path("items").size()).isZero();
+            assertThat(jdbc.sql("""
+                    SELECT COUNT(*) FROM inventory i JOIN location l ON l.id=i.location_id WHERE l.code='REC-WH'
+                    """).query(Long.class).single()).isZero();
+
+            var first = worker.send("POST", "/api/v1/receipts", staffToken, valid, "receiving-first");
+            assertThat(first.statusCode()).isEqualTo(201);
+            String code = body(first).path("receiptId").asString();
+            assertThat(body(worker.send("POST", "/api/v1/receipts", staffToken, valid, "receiving-second"))
+                    .path("receiptId").asString()).isEqualTo(code);
+            assertThat(saleStock("REC-WH", "REC-SKU-A")).containsExactly(4, 0);
+            assertThat(saleStock("REC-WH", "REC-SKU-B")).containsExactly(2, 0);
+            assertThat(readCatalog(worker, "/api/v1/receipts/" + code).path("items").size()).isEqualTo(2);
+            assertThat(jdbc.sql("""
+                    SELECT COUNT(*) FROM inventory_history
+                    WHERE reference_id=:code AND actor_employee_id=:employee AND on_hand_after>on_hand_before
+                    """).param("code", code).param("employee", Long.parseLong(employeeId)).query(Long.class).single()).isEqualTo(2L);
+            assertThat(readCatalog(worker, "/api/v1/purchase-orders/PO-REC-RACE").path("status").asString())
+                    .isEqualTo("PARTIALLY_RECEIVED");
+
+            String remaining = receiptPayload("REQ-REC-RACE", "PO-REC-RACE", "REC-WH", items, List.of(6, 8));
+            var receiving = calls.submit(() -> worker.send("POST", "/api/v1/receipts", staffToken, remaining, "receiving-race"));
+            var cancel = calls.submit(() -> purchaseAction(worker, "/api/v1/purchase-orders/PO-REC-RACE/actions",
+                    staffToken, "cancel-receipt-race", "CANCEL_REMAINDER", null));
+            int receiveStatus = receiving.get().statusCode();
+            int cancelStatus = cancel.get().statusCode();
+            assertThat(List.of(receiveStatus, cancelStatus)).isIn(List.of(201, 409), List.of(409, 200));
+            var order = readCatalog(worker, "/api/v1/purchase-orders/PO-REC-RACE");
+            assertThat(order.path("status").asString()).isEqualTo(receiveStatus == 201 ? "RECEIVED" : "REMAINDER_CANCELLED");
+            assertThat(order.path("items").get(0).path("remainingQuantity").asInt()).isZero();
+            assertThat(saleStock("REC-WH", "REC-SKU-A")).containsExactly(receiveStatus == 201 ? 10 : 4, 0);
+
+            var fullItem = readCatalog(worker, "/api/v1/purchase-orders/PO-REC-FULL").path("items").get(0)
+                    .path("purchaseItemId").asString();
+            var full = receiptPayload("REQ-REC-FULL", "PO-REC-FULL", "REC-WH", List.of(fullItem), List.of(1));
+            assertThat(worker.send("POST", "/api/v1/receipts", staffToken, full, "receiving-full").statusCode()).isEqualTo(201);
+            assertThat(readCatalog(worker, "/api/v1/purchase-orders/PO-REC-FULL").path("status").asString()).isEqualTo("RECEIVED");
+            assertError(worker.send("GET", "/api/v1/receipts?locationId=REC-OTHER", null, null), 403, "FORBIDDEN");
+        }
+    }
+
+    private String receiptPayload(String request, String order, String location, List<String> itemIds, List<Integer> quantities) {
+        var items = java.util.stream.IntStream.range(0, itemIds.size())
+                .mapToObj(index -> Map.of("purchaseItemId", itemIds.get(index), "quantity", quantities.get(index))).toList();
+        return json.writeValueAsString(Map.of("receiptRequestId", request, "purchaseOrderId", order,
+                "locationId", location, "items", items));
+    }
+
     private Map<String, ?> reserve(String request, String order, String sku, int quantity) {
         return Map.of("reservationRequestId", request, "externalTransactionId", order, "locationId", "RSV-WH",
                 "items", List.of(Map.of("skuId", sku, "quantity", quantity)));

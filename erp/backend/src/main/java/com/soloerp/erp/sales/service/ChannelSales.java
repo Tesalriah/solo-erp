@@ -12,6 +12,7 @@ import com.soloerp.erp.catalog.dto.CatalogInput;
 import com.soloerp.erp.catalog.dto.CatalogInput.Search;
 import com.soloerp.erp.catalog.dto.CatalogResponse.Page;
 import com.soloerp.erp.integrationauth.security.ChannelAccess;
+import com.soloerp.erp.inventory.repository.StockHistoryRepository;
 import com.soloerp.erp.inventory.service.InventoryWrites;
 import com.soloerp.erp.reservation.repository.ReservationRepository;
 import com.soloerp.erp.reservation.repository.ReservationRepository.Line;
@@ -36,13 +37,15 @@ public class ChannelSales {
 
     private final SaleRepository sales;
     private final OperationMemos memos;
+    private final StockHistoryRepository history;
     private final ReservationRepository reservations;
     private final InventoryWrites writes;
     private final ObjectMapper json;
 
-    ChannelSales(SaleRepository sales, ReservationRepository reservations, InventoryWrites writes, ObjectMapper json, OperationMemos memos) {
+    ChannelSales(SaleRepository sales, ReservationRepository reservations, InventoryWrites writes, ObjectMapper json, OperationMemos memos, StockHistoryRepository history) {
         this.sales = sales;
         this.memos = memos;
+        this.history = history;
         this.reservations = reservations;
         this.writes = writes;
         this.json = json;
@@ -104,7 +107,7 @@ public class ChannelSales {
                 if (!reservations.consume(line.inventoryId(), line.quantity())) {
                     throw conflict("판매를 확정할 수 있는 예약 수량이 부족합니다.");
                 }
-                reservations.history(line.inventoryId(), "POS_SALE_CONSUMED", code, -line.quantity(), -line.quantity());
+                history.record(line.inventoryId(), "POS_SALE_CONSUMED", code, -line.quantity(), -line.quantity());
             }
             reservations.settle(reservation.id(), "CONSUMED", now);
         } else {

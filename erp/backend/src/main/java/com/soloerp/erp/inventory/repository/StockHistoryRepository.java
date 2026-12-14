@@ -54,6 +54,26 @@ public class StockHistoryRepository {
                 .param("offset", query.page().offset()).query(StockHistoryRepository::history).list();
     }
 
+    public void record(long inventoryId, String event, String reservationId, int reservedDelta) {
+        record(inventoryId, event, reservationId, 0, reservedDelta);
+    }
+
+    public void record(long inventoryId, String event, String referenceId, int onHandDelta, int reservedDelta) {
+        record(inventoryId, event, referenceId, onHandDelta, reservedDelta, null);
+    }
+
+    public void record(long inventoryId, String event, String referenceId, int onHandDelta, int reservedDelta, Long employeeId) {
+        jdbc.sql("""
+                INSERT INTO inventory_history (inventory_id,event_type,reference_id,actor_employee_id,occurred_at,
+                    on_hand_before,on_hand_after,reserved_before,reserved_after,defective_before,defective_after)
+                SELECT i.id,:event,:reference,:employee,UTC_TIMESTAMP(6),
+                    CAST(i.on_hand_quantity AS SIGNED) - :onHandDelta,i.on_hand_quantity,
+                    CAST(i.reserved_quantity AS SIGNED) - :delta,i.reserved_quantity,i.defective_quantity,i.defective_quantity
+                FROM inventory i WHERE i.id=:id
+                """).param("id", inventoryId).param("event", event).param("reference", referenceId)
+                .param("onHandDelta", onHandDelta).param("delta", reservedDelta).param("employee", employeeId).update();
+    }
+
     private static StockHistory history(ResultSet row, int index) throws SQLException {
         var before = new Amounts(row.getInt("on_hand_before"), row.getInt("reserved_before"), row.getInt("defective_before"));
         var after = new Amounts(row.getInt("on_hand_after"), row.getInt("reserved_after"), row.getInt("defective_after"));

@@ -11,6 +11,7 @@ import com.soloerp.erp.audit.repository.AuditLog;
 import com.soloerp.erp.catalog.dto.CatalogInput;
 import com.soloerp.erp.catalog.dto.CatalogInput.Search;
 import com.soloerp.erp.catalog.dto.CatalogResponse.Page;
+import com.soloerp.erp.inventory.repository.StockHistoryRepository;
 import com.soloerp.erp.inventory.service.InventoryWrites;
 import com.soloerp.erp.inventory.service.StaffInventory;
 import com.soloerp.erp.inventory.service.StaffLocationAccess;
@@ -37,6 +38,7 @@ public class StaffShipments {
     private final StaffLocationAccess locations;
     private final ShipmentRepository shipments;
     private final OperationMemos memos;
+    private final StockHistoryRepository history;
     private final ReservationRepository reservations;
     private final SaleRepository sales;
     private final InventoryWrites writes;
@@ -44,12 +46,13 @@ public class StaffShipments {
     private final ObjectMapper json;
 
     StaffShipments(StaffLocationAccess locations, ShipmentRepository shipments, ReservationRepository reservations,
-                   SaleRepository sales, InventoryWrites writes, AuditLog audit, ObjectMapper json, OperationMemos memos) {
+                   SaleRepository sales, InventoryWrites writes, AuditLog audit, ObjectMapper json, OperationMemos memos, StockHistoryRepository history) {
         this.locations = locations;
         this.shipments = shipments;
         this.reservations = reservations;
         this.sales = sales;
         this.memos = memos;
+        this.history = history;
         this.writes = writes;
         this.audit = audit;
         this.json = json;
@@ -101,7 +104,7 @@ public class StaffShipments {
             if (!reservations.consume(line.inventoryId(), line.quantity())) {
                 throw conflict("출고할 수 있는 예약 수량이 부족합니다.");
             }
-            reservations.history(line.inventoryId(), "SHOP_SHIPMENT_CONSUMED", code, -line.quantity(), -line.quantity(), employee);
+            history.record(line.inventoryId(), "SHOP_SHIPMENT_CONSUMED", code, -line.quantity(), -line.quantity(), employee);
         }
         reservations.changeStatus(reservation.id(), "CONSUMED");
         audit.recordSuccess("EMPLOYEE", employeeId, CONFIRM, "SHIPMENT", code, traceId);

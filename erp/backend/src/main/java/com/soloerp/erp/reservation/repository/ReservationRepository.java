@@ -191,26 +191,6 @@ public class ReservationRepository {
                 .param("id", reservationId).param("status", status).update();
     }
 
-    public void history(long inventoryId, String event, String reservationId, int reservedDelta) {
-        history(inventoryId, event, reservationId, 0, reservedDelta);
-    }
-
-    public void history(long inventoryId, String event, String referenceId, int onHandDelta, int reservedDelta) {
-        history(inventoryId, event, referenceId, onHandDelta, reservedDelta, null);
-    }
-
-    public void history(long inventoryId, String event, String referenceId, int onHandDelta, int reservedDelta, Long employeeId) {
-        jdbc.sql("""
-                INSERT INTO inventory_history (inventory_id,event_type,reference_id,actor_employee_id,occurred_at,
-                    on_hand_before,on_hand_after,reserved_before,reserved_after,defective_before,defective_after)
-                SELECT i.id,:event,:reference,:employee,UTC_TIMESTAMP(6),
-                    CAST(i.on_hand_quantity AS SIGNED) - :onHandDelta,i.on_hand_quantity,
-                    CAST(i.reserved_quantity AS SIGNED) - :delta,i.reserved_quantity,i.defective_quantity,i.defective_quantity
-                FROM inventory i WHERE i.id=:id
-                """).param("id", inventoryId).param("event", event).param("reference", referenceId)
-                .param("onHandDelta", onHandDelta).param("delta", reservedDelta).param("employee", employeeId).update();
-    }
-
     public List<String> expiredShopCodes() {
         return jdbc.sql("""
                 SELECT reservation_code FROM inventory_reservation
