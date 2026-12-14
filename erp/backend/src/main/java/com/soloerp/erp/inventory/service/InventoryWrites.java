@@ -1,4 +1,4 @@
-package com.soloerp.erp.integrationauth.service;
+package com.soloerp.erp.inventory.service;
 
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -17,11 +17,11 @@ import org.springframework.transaction.support.TransactionTemplate;
 import tools.jackson.databind.ObjectMapper;
 
 @Component
-public class ChannelWrites {
+public class InventoryWrites {
     private final ObjectMapper json;
     private final TransactionTemplate writes;
 
-    ChannelWrites(ObjectMapper json, PlatformTransactionManager manager) {
+    InventoryWrites(ObjectMapper json, PlatformTransactionManager manager) {
         this.json = json;
         this.writes = new TransactionTemplate(manager);
         this.writes.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);

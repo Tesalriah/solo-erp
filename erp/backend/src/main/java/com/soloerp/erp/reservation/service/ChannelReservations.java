@@ -11,7 +11,7 @@ import com.soloerp.erp.catalog.dto.CatalogInput;
 import com.soloerp.erp.catalog.dto.CatalogInput.Search;
 import com.soloerp.erp.catalog.dto.CatalogResponse.Page;
 import com.soloerp.erp.integrationauth.security.ChannelAccess;
-import com.soloerp.erp.integrationauth.service.ChannelWrites;
+import com.soloerp.erp.inventory.service.InventoryWrites;
 import com.soloerp.erp.reservation.dto.ReservationRequest;
 import com.soloerp.erp.reservation.dto.ReservationResponse;
 import com.soloerp.erp.reservation.repository.ReservationRepository;
@@ -32,9 +32,9 @@ public class ChannelReservations {
     private final ReservationRepository repo;
     private final ObjectMapper json;
     private final ReservationViews views;
-    private final ChannelWrites writes;
+    private final InventoryWrites writes;
 
-    ChannelReservations(ReservationRepository repo, ObjectMapper json, ChannelWrites writes, ReservationViews views) {
+    ChannelReservations(ReservationRepository repo, ObjectMapper json, InventoryWrites writes, ReservationViews views) {
         this.repo = repo;
         this.json = json;
         this.views = views;
@@ -45,19 +45,19 @@ public class ChannelReservations {
         String source = source(jwt);
         String locationCode = ChannelAccess.requireLocation(jwt, input.locationId());
         var normalized = new ReservationRequest(input.reservationRequestId(), input.externalTransactionId(), locationCode, input.items());
-        return writes.transact(() -> create(source, ChannelWrites.key(key), normalized));
+        return writes.transact(() -> create(source, InventoryWrites.key(key), normalized));
     }
 
     private ReservationResponse create(String source, String key, ReservationRequest input) {
         String hash = writes.hash(input);
         var memo = repo.lockMemo(source, CREATE, key, hash);
-        ChannelWrites.verifyHash(hash, memo.hash());
+        InventoryWrites.verifyHash(hash, memo.hash());
         if (memo.result() != null) {
             return json.readValue(memo.result(), ReservationResponse.class);
         }
         var existing = repo.byRequest(source, input.reservationRequestId());
         if (existing.isPresent()) {
-            ChannelWrites.verifyHash(hash, existing.get().hash());
+            InventoryWrites.verifyHash(hash, existing.get().hash());
             return completeCreate(source, key, existing.get());
         }
 
@@ -79,7 +79,7 @@ public class ChannelReservations {
                 location.id(), now, source.equals("SHOP") ? now.plus(10, ChronoUnit.MINUTES) : null);
         var row = repo.byRequest(source, input.reservationRequestId()).orElseThrow(() ->
                 new ApiProblem(HttpStatus.CONFLICT, "STATE_CONFLICT", "같은 거래에 유효한 예약이 이미 있습니다."));
-        ChannelWrites.verifyHash(hash, row.hash());
+        InventoryWrites.verifyHash(hash, row.hash());
         if (code.equals(row.code())) {
             allocate(row, input.items());
         }
@@ -132,13 +132,13 @@ public class ChannelReservations {
     public void release(Jwt jwt, String code, String headerKey) {
         String source = source(jwt);
         String reservationId = CatalogInput.code(code, "reservationId");
-        String key = ChannelWrites.key(headerKey);
+        String key = InventoryWrites.key(headerKey);
         writes.transact(() -> {
             var row = repo.byCode(source, reservationId, true).orElseThrow(ChannelReservations::missing);
             ChannelAccess.requireLocation(jwt, row.locationCode());
             String hash = writes.hash(row.code());
             var memo = repo.lockMemo(source, RELEASE, key, hash);
-            ChannelWrites.verifyHash(hash, memo.hash());
+            InventoryWrites.verifyHash(hash, memo.hash());
             if (memo.result() == null) {
                 switch (row.status()) {
                     case "ACTIVE" -> close(row, isExpired(row, Instant.now()) ? "EXPIRED" : "RELEASED");

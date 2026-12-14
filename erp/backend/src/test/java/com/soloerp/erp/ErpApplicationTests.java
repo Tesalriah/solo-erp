@@ -1051,6 +1051,121 @@ class ErpApplicationTests {
                 .param("code", code).update();
     }
 
+    // 출고 재시도와 취소 경합을 실제 원장 수량, 판매 상태, 감사 이력으로 검증한다.
+    @Test
+    void shipsTheWholeShopOrderOnceAndSerializesCancellation() throws Exception {
+        jdbc.sql("""
+                INSERT INTO location (code,name,type) VALUES
+                    ('SHIP-WH','출고 센터','WAREHOUSE'),('SHIP-OTHER','다른 출고 센터','WAREHOUSE')
+                """).update();
+        jdbc.sql("INSERT INTO category (code,name) VALUES ('SHIP-CAT','출고 검증 분류')").update();
+        jdbc.sql("""
+                INSERT INTO product (name,category_id) SELECT '출고 검증 상품',id FROM category WHERE code='SHIP-CAT'
+                """).update();
+        jdbc.sql("""
+                INSERT INTO product_variant (product_id,sku_code,color,size,purchase_cost,base_price)
+                SELECT p.id,sku.code,'네이비','M',1000,2000 FROM product p
+                CROSS JOIN (SELECT 'SHIP-SKU-A' AS code UNION ALL SELECT 'SHIP-SKU-B') sku
+                WHERE p.name='출고 검증 상품'
+                """).update();
+        jdbc.sql("""
+                INSERT INTO inventory (product_variant_id,location_id,on_hand_quantity)
+                SELECT v.id,l.id,20 FROM product_variant v CROSS JOIN location l
+                WHERE v.sku_code IN ('SHIP-SKU-A','SHIP-SKU-B') AND l.code='SHIP-WH'
+                """).update();
+        var channel = serviceJwtTokens.issue("shop-shipment", List.of("sales:read", "sales:write", "reservations:read",
+                "reservations:write"), List.of("SHIP-WH"), "SHOP");
+        String route = "/api/v1/shipments";
+        String reservationRoute = "/api/v1/inventory-reservations";
+
+        try (var admin = new Browser(); var operator = new Browser(); var staff = new Browser();
+             var client = HttpClient.newHttpClient(); var calls = Executors.newVirtualThreadPerTaskExecutor()) {
+            var adminToken = loginAdmin(admin);
+            var employee = created(admin, ADMIN_PATH, adminToken,
+                    Map.of("employeeCode", "SHIP-OP", "name", "출고 담당", "locationId", "SHIP-WH"));
+            var employeePath = ADMIN_PATH + "/" + employee.path("id").asString();
+            assertThat(write(admin, "POST", employeePath + "/account", adminToken,
+                    Map.of("loginId", "shipping-operator", "password", PASSWORD)).statusCode()).isEqualTo(201);
+            var role = jdbc.sql("SELECT id FROM `role` WHERE code='INVENTORY_OPERATOR'").query(Long.class).single();
+            assertThat(write(admin, "PUT", employeePath + "/roles", adminToken,
+                    Map.of("roleIds", List.of(role.toString()))).statusCode()).isEqualTo(200);
+            assertThat(login(operator, csrf(operator), "shipping-operator", PASSWORD).statusCode()).isEqualTo(200);
+            assertThat(login(staff, csrf(staff), "staff", PASSWORD).statusCode()).isEqualTo(200);
+            String staffToken = csrf(operator);
+
+            var first = shipmentSale(client, channel, "SHIP-ORDER-1");
+            String reservationId = first.path("reservationId").asString();
+            String saleId = first.path("saleId").asString();
+            assertError(channelGet(client, route, channel), 401, "UNAUTHENTICATED");
+            assertError(shipRequest(staff, route, csrf(staff), "ship-key", reservationId), 403, "FORBIDDEN");
+            assertError(shipRequest(operator, route, null, "ship-key", reservationId), 403, "CSRF_INVALID");
+            assertError(shipRequest(operator, route, staffToken, null, reservationId), 400, "VALIDATION_FAILED");
+            assertError(operator.send("GET", route + "?locationId=SHIP-OTHER", null, null), 403, "FORBIDDEN");
+
+            var posted = shipRequest(operator, route, staffToken, "ship-key", reservationId);
+            assertThat(posted.statusCode()).isEqualTo(201);
+            var shipment = body(posted);
+            String code = shipment.path("shipmentId").asString();
+            assertThat(shipment.path("items").size()).isEqualTo(2);
+            assertThat(body(shipRequest(operator, route, staffToken, "ship-key", reservationId)).path("shipmentId").asString())
+                    .isEqualTo(code);
+            assertThat(body(shipRequest(operator, route, staffToken, "ship-retry", reservationId)).path("shipmentId").asString())
+                    .isEqualTo(code);
+            assertThat(readCatalog(operator, route + "?reservationId=" + reservationId).path("items").get(0)
+                    .path("shipmentId").asString()).isEqualTo(code);
+            assertThat(readCatalog(operator, route + "/" + code).path("externalTransactionId").asString())
+                    .isEqualTo("SHIP-ORDER-1");
+            var shippedSale = body(channelGet(client, "/api/v1/sales/" + saleId, channel));
+            assertThat(shippedSale.path("status").asString()).isEqualTo("SHIPPED");
+            assertThat(shippedSale.path("recognizedAt").asString()).isEqualTo(shipment.path("shippedAt").asString());
+            assertThat(shippedSale.path("shippedAt").asString()).isEqualTo(shipment.path("shippedAt").asString());
+            assertThat(saleStock("SHIP-WH", "SHIP-SKU-A")).containsExactly(18, 0);
+            assertThat(saleStock("SHIP-WH", "SHIP-SKU-B")).containsExactly(17, 0);
+            assertThat(jdbc.sql("SELECT COUNT(*) FROM audit_log WHERE operation='SHIPMENT_CONFIRM' AND target_identifier=:code")
+                    .param("code", code).query(Long.class).single()).isEqualTo(1L);
+            assertThat(jdbc.sql("SELECT COUNT(*) FROM inventory_history WHERE reference_id=:code AND actor_employee_id=:actor")
+                    .param("code", code).param("actor", Long.parseLong(employee.path("id").asString())).query(Long.class).single()).isEqualTo(2L);
+
+            var race = shipmentSale(client, channel, "SHIP-ORDER-RACE");
+            String raceReservation = race.path("reservationId").asString();
+            assertError(shipRequest(operator, route, staffToken, "ship-key", raceReservation), 409, "IDEMPOTENCY_CONFLICT");
+            var shipping = calls.submit(() -> shipRequest(operator, route, staffToken, "ship-race", raceReservation).statusCode());
+            var cancel = calls.submit(() -> reservationRequest(client, "DELETE", reservationRoute + "/" + raceReservation,
+                    channel, "cancel-race", null).statusCode());
+            int shippingStatus = shipping.get();
+            int cancelStatus = cancel.get();
+            assertThat(List.of(shippingStatus, cancelStatus)).isIn(List.of(201, 409), List.of(409, 204));
+            assertThat(saleStock("SHIP-WH", "SHIP-SKU-A")).containsExactly(shippingStatus == 201 ? 16 : 18, 0);
+            assertThat(saleStock("SHIP-WH", "SHIP-SKU-B")).containsExactly(shippingStatus == 201 ? 14 : 17, 0);
+            var raceSale = body(channelGet(client, "/api/v1/sales/" + race.path("saleId").asString(), channel));
+            assertThat(raceSale.path("status").asString()).isEqualTo(shippingStatus == 201 ? "SHIPPED" : "CANCELLED");
+
+            jdbc.sql("""
+                    UPDATE employee SET location_id=(SELECT id FROM location WHERE code='SHIP-OTHER') WHERE id=:id
+                    """).param("id", Long.parseLong(employee.path("id").asString())).update();
+            assertError(operator.send("GET", route + "/" + code, null, null), 404, "NOT_FOUND");
+            assertError(shipRequest(operator, route, staffToken, "ship-retry", reservationId), 403, "FORBIDDEN");
+        }
+    }
+
+    private JsonNode shipmentSale(HttpClient client, String token, String order) throws Exception {
+        var reserved = reservationRequest(client, "POST", "/api/v1/inventory-reservations", token, order, Map.of(
+                "reservationRequestId", "REQ-" + order, "externalTransactionId", order, "locationId", "SHIP-WH",
+                "items", List.of(Map.of("skuId", "SHIP-SKU-A", "quantity", 2), Map.of("skuId", "SHIP-SKU-B", "quantity", 3))));
+        assertThat(reserved.statusCode()).isEqualTo(201);
+        String reservation = body(reserved).path("reservationId").asString();
+        var paid = reservationRequest(client, "POST", "/api/v1/sales", token, order,
+                saleRequest(order, reservation, "SHIP-WH",
+                        List.of(saleLine("ITEM-A", "SHIP-SKU-A", 2), saleLine("ITEM-B", "SHIP-SKU-B", 3))));
+        assertThat(paid.statusCode()).isEqualTo(201);
+        return body(paid);
+    }
+
+    private HttpResponse<String> shipRequest(Browser browser, String route, String csrf, String key, String reservation)
+            throws Exception {
+        return browser.send("POST", route, csrf, json.writeValueAsString(Map.of("reservationId", reservation)), key);
+    }
+
     private Map<String, ?> reserve(String request, String order, String sku, int quantity) {
         return Map.of("reservationRequestId", request, "externalTransactionId", order, "locationId", "RSV-WH",
                 "items", List.of(Map.of("skuId", sku, "quantity", quantity)));
@@ -1284,7 +1399,14 @@ class ErpApplicationTests {
         private final HttpClient client = HttpClient.newBuilder().cookieHandler(cookies).build();
 
         HttpResponse<String> send(String verb, String path, String csrf, String body) throws Exception {
+            return send(verb, path, csrf, body, null);
+        }
+
+        HttpResponse<String> send(String verb, String path, String csrf, String body, String key) throws Exception {
             var request = HttpRequest.newBuilder(uri(path)).timeout(Duration.ofSeconds(15));
+            if (key != null) {
+                request.header("Idempotency-Key", key);
+            }
             if (csrf != null) {
                 request.header("X-CSRF-Token", csrf);
             }
