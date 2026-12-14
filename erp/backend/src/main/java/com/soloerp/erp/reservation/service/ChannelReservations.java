@@ -18,7 +18,6 @@ import com.soloerp.erp.integrationauth.security.ChannelAccess;
 import com.soloerp.erp.reservation.dto.ReservationRequest;
 import com.soloerp.erp.reservation.dto.ReservationResponse;
 import com.soloerp.erp.reservation.repository.ReservationRepository;
-import com.soloerp.erp.reservation.repository.ReservationRepository.Line;
 import com.soloerp.erp.reservation.repository.ReservationRepository.Row;
 import com.soloerp.erp.web.ApiProblem;
 
@@ -39,11 +38,13 @@ public class ChannelReservations {
     private static final String RELEASE = "RESERVATION_RELEASE";
     private final ReservationRepository repo;
     private final ObjectMapper json;
+    private final ReservationViews views;
     private final TransactionTemplate writes;
 
-    ChannelReservations(ReservationRepository repo, ObjectMapper json, PlatformTransactionManager manager) {
+    ChannelReservations(ReservationRepository repo, ObjectMapper json, PlatformTransactionManager manager, ReservationViews views) {
         this.repo = repo;
         this.json = json;
+        this.views = views;
         this.writes = new TransactionTemplate(manager);
         this.writes.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
         this.writes.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
@@ -95,7 +96,7 @@ public class ChannelReservations {
     }
 
     private ReservationResponse completeCreate(String source, String key, Row row) {
-        var result = response(row, repo.lines(List.of(row.id())));
+        var result = views.detail(row);
         repo.complete(source, CREATE, key, 201, json.writeValueAsString(result));
         return result;
     }
@@ -120,7 +121,7 @@ public class ChannelReservations {
     public ReservationResponse detail(Jwt jwt, String code) {
         var row = repo.byCode(source(jwt), CatalogInput.code(code, "reservationId"), false).orElseThrow(ChannelReservations::missing);
         ChannelAccess.requireLocation(jwt, row.locationCode());
-        return response(row, repo.lines(List.of(row.id())));
+        return views.detail(row);
     }
 
     public Page<ReservationResponse> list(Jwt jwt, String externalId, String requestId, Search page) {
@@ -134,10 +135,7 @@ public class ChannelReservations {
         }
         var rows = repo.list(source, locations, CatalogInput.code(externalId, "externalTransactionId"),
                 CatalogInput.code(requestId, "reservationRequestId"), page);
-        var visible = rows.stream().limit(page.size()).toList();
-        var lines = repo.lines(visible.stream().map(Row::id).toList()).stream().collect(Collectors.groupingBy(Line::reservationId));
-        var items = visible.stream().map(row -> response(row, lines.getOrDefault(row.id(), List.of()))).toList();
-        return new Page<>(items, page.page(), page.size(), rows.size() > page.size());
+        return views.page(rows, page);
     }
 
     public void release(Jwt jwt, String code, String headerKey) {
@@ -196,12 +194,6 @@ public class ChannelReservations {
 
     private static boolean isExpired(Row row, Instant now) {
         return row.status().equals("ACTIVE") && row.expiresAt() != null && !row.expiresAt().isAfter(now);
-    }
-
-    private static ReservationResponse response(Row row, List<Line> lines) {
-        return new ReservationResponse(row.code(), row.requestId(), row.externalId(), row.locationCode(), row.status(),
-                lines.stream().map(line -> new ReservationResponse.Line(line.skuCode(), line.quantity())).toList(),
-                row.createdAt(), row.expiresAt());
     }
 
     private static String source(Jwt jwt) {

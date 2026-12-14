@@ -125,6 +125,27 @@ public class ReservationRepository {
         return query.query(ReservationRepository::row).list();
     }
 
+    // 직원 조회는 소속 장소 ID를 항상 SQL에 포함한다.
+    public Optional<Row> staffDetail(long locationId, String code) {
+        return jdbc.sql(RESERVATION + " WHERE r.location_id=:locationId AND r.reservation_code=:code")
+                .param("locationId", locationId).param("code", code).query(ReservationRepository::row).optional();
+    }
+
+    public List<Row> staffList(long locationId, String status, String externalId, Search page) {
+        var sql = RESERVATION + " WHERE r.location_id=:locationId"
+                + (status == null ? "" : " AND r.status=:status")
+                + (externalId == null ? "" : " AND r.external_transaction_id=:externalId");
+        var query = jdbc.sql(sql + " ORDER BY r.created_at DESC, r.id DESC LIMIT :limit OFFSET :offset")
+                .param("locationId", locationId).param("limit", page.size() + 1).param("offset", page.offset());
+        if (status != null) {
+            query.param("status", status);
+        }
+        if (externalId != null) {
+            query.param("externalId", externalId);
+        }
+        return query.query(ReservationRepository::row).list();
+    }
+
     public List<Candidate> candidates(long locationId, List<String> codes) {
         return jdbc.sql("""
                 SELECT i.id, v.sku_code FROM inventory i
