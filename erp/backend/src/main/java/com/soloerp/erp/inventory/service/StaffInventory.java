@@ -5,7 +5,10 @@ import com.soloerp.erp.catalog.dto.CatalogInput;
 import com.soloerp.erp.catalog.dto.CatalogResponse.Page;
 import com.soloerp.erp.inventory.dto.InventoryQuery;
 import com.soloerp.erp.inventory.dto.StaffStock;
+import com.soloerp.erp.inventory.dto.StockHistory;
+import com.soloerp.erp.inventory.dto.StockHistoryQuery;
 import com.soloerp.erp.inventory.repository.StaffInventoryRepository;
+import com.soloerp.erp.inventory.repository.StockHistoryRepository;
 import com.soloerp.erp.web.ApiProblem;
 
 import org.springframework.http.HttpStatus;
@@ -21,17 +24,27 @@ public class StaffInventory {
 
     private final StaffInventoryRepository inventory;
     private final AuditLog audit;
+    private final StockHistoryRepository history;
     private final StaffLocationAccess locations;
 
-    StaffInventory(StaffInventoryRepository inventory, AuditLog audit, StaffLocationAccess locations) {
+    StaffInventory(StaffInventoryRepository inventory, AuditLog audit, StaffLocationAccess locations,
+                   StockHistoryRepository history) {
         this.inventory = inventory;
         this.audit = audit;
         this.locations = locations;
+        this.history = history;
     }
 
     public Page<StaffStock> list(InventoryQuery query, String employeeId) {
         var assignment = locations.require(employeeId, query.locationId(), READ_PERMISSION);
         var rows = inventory.list(assignment.locationId(), query);
+        var page = query.page();
+        return new Page<>(rows.stream().limit(page.size()).toList(), page.page(), page.size(), rows.size() > page.size());
+    }
+
+    public Page<StockHistory> history(StockHistoryQuery query, String employeeId) {
+        var assignment = locations.require(employeeId, query.locationId(), READ_PERMISSION);
+        var rows = history.list(assignment.locationId(), query);
         var page = query.page();
         return new Page<>(rows.stream().limit(page.size()).toList(), page.page(), page.size(), rows.size() > page.size());
     }
