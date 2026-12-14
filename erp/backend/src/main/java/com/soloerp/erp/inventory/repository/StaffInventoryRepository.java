@@ -34,9 +34,9 @@ public class StaffInventoryRepository {
     }
 
     // 로그인 당시 저장된 소속 대신 현재 권한과 담당 장소를 함께 조회한다.
-    public Optional<Assignment> assignment(long employeeId, String permission) {
+    public Optional<Assignment> assignment(long employeeId, String... permissions) {
         return jdbc.sql("""
-                SELECT DISTINCT l.id, l.code
+                SELECT l.id, l.code
                 FROM employee e
                 JOIN user_account u ON u.employee_id = e.id
                 JOIN location l ON l.id = e.location_id
@@ -44,8 +44,10 @@ public class StaffInventoryRepository {
                 JOIN role_permission rp ON rp.role_id = er.role_id
                 JOIN permission p ON p.id = rp.permission_id
                 WHERE e.id = :employeeId AND e.employment_status = 'ACTIVE'
-                      AND u.active = true AND p.code = :permission
-                """).param("employeeId", employeeId).param("permission", permission)
+                      AND u.active = true AND p.code IN (:permissions)
+                GROUP BY l.id, l.code
+                HAVING COUNT(DISTINCT p.code) = :permissionCount
+                """).param("employeeId", employeeId).param("permissions", List.of(permissions)).param("permissionCount", permissions.length)
                 .query((row, index) -> new Assignment(row.getLong("id"), row.getString("code"))).optional();
     }
 
@@ -72,6 +74,25 @@ public class StaffInventoryRepository {
         return jdbc.sql(STOCK + " AND v.sku_code = :skuId")
                 .param("assignedLocationId", assignedLocationId).param("skuId", skuId)
                 .query(StaffInventoryRepository::stock).optional();
+    }
+
+    public record SafetyStockRow(long id, int quantity) {
+    }
+
+    // 같은 장소·SKU 행을 잠가 변경 전 수량과 감사 기록의 순서를 일치시킨다.
+    public Optional<SafetyStockRow> lockSafetyStock(long assignedLocationId, String skuId) {
+        return jdbc.sql("""
+                SELECT i.id, i.safety_stock_quantity
+                FROM inventory i JOIN product_variant v ON v.id = i.product_variant_id
+                WHERE i.location_id = :assignedLocationId AND v.sku_code = :skuId
+                FOR UPDATE
+                """).param("assignedLocationId", assignedLocationId).param("skuId", skuId)
+                .query((row, index) -> new SafetyStockRow(row.getLong("id"), row.getInt("safety_stock_quantity"))).optional();
+    }
+
+    public void updateSafetyStock(long inventoryId, int quantity) {
+        jdbc.sql("UPDATE inventory SET safety_stock_quantity = :quantity WHERE id = :id")
+                .param("quantity", quantity).param("id", inventoryId).update();
     }
 
     private static StaffStock stock(ResultSet row, int index) throws SQLException {

@@ -433,6 +433,42 @@ class ErpApplicationTests {
             assertError(operator.send("GET", route + "/INV-LOC-A/NO-STOCK", null, null), 404, "NOT_FOUND");
             assertError(operator.send("GET", route + "?locationId=INV-LOC-B", null, null), 403, "FORBIDDEN");
 
+            // 기준 변경은 가용수량을 바꾸지 않는다. 같은 값 반복과 거절 요청은 추가 감사를 남기지 않는다.
+            var updatePath = route + "/INV-LOC-A/INV-SKU-A/safety-stock";
+            var operatorToken = csrf(operator);
+            var newLimit = Map.of("safetyStockQuantity", 8);
+            assertError(write(operator, "PUT", updatePath, null, newLimit), 403, "CSRF_INVALID");
+            assertError(write(staff, "PUT", updatePath, csrf(staff), newLimit), 403, "FORBIDDEN");
+            assertError(write(operator, "PUT", route + "/INV-LOC-B/INV-SKU-A/safety-stock", operatorToken, newLimit),
+                    403, "FORBIDDEN");
+            assertError(write(operator, "PUT", route + "/INV-LOC-A/MISSING/safety-stock", operatorToken, newLimit),
+                    404, "NOT_FOUND");
+            for (var invalid : List.of(-1, 2147483648L, "8")) {
+                assertError(write(operator, "PUT", updatePath, operatorToken, Map.of("safetyStockQuantity", invalid)),
+                        400, "VALIDATION_FAILED");
+            }
+            var updated = write(operator, "PUT", updatePath, operatorToken, newLimit);
+            assertThat(updated.statusCode()).isEqualTo(200);
+            assertThat(body(updated).path("availableQuantity").asInt()).isEqualTo(8);
+            assertThat(body(updated).path("safetyStockQuantity").asInt()).isEqualTo(8);
+            assertThat(readCatalog(operator, route + "?lowStockOnly=true").path("items").size()).isZero();
+            assertThat(write(operator, "PUT", updatePath, operatorToken, newLimit).statusCode()).isEqualTo(200);
+            assertThat(write(operator, "PUT", updatePath, operatorToken, Map.of("safetyStockQuantity", 0)).statusCode())
+                    .isEqualTo(200);
+            assertThat(write(operator, "PUT", updatePath, operatorToken, Map.of("safetyStockQuantity", Integer.MAX_VALUE))
+                    .statusCode()).isEqualTo(200);
+            var latest = readCatalog(operator, route + "/INV-LOC-A/INV-SKU-A");
+            assertThat(latest.path("safetyStockQuantity").asInt()).isEqualTo(Integer.MAX_VALUE);
+            assertThat(latest.path("onHandQuantity").asInt()).isEqualTo(12);
+            assertThat(latest.path("reservedQuantity").asInt()).isEqualTo(4);
+            assertThat(latest.path("defectiveQuantity").asInt()).isEqualTo(3);
+            assertThat(latest.path("reservationOnHold").asBoolean()).isTrue();
+            assertThat(jdbc.sql("""
+                    SELECT reason FROM audit_log WHERE operation='SAFETY_STOCK_UPDATE' AND actor_identifier=:employeeId
+                    ORDER BY id
+                    """).param("employeeId", employeeId).query(String.class).list())
+                    .containsExactly("안전재고 기준 변경 9 → 8", "안전재고 기준 변경 8 → 0", "안전재고 기준 변경 0 → 2147483647");
+
             jdbc.sql("""
                     UPDATE employee SET location_id=(SELECT id FROM location WHERE code='INV-LOC-B') WHERE id=:id
                     """).param("id", Long.parseLong(employeeId)).update();
