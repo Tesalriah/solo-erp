@@ -372,6 +372,47 @@ class ErpApplicationTests {
         }
     }
 
+    // 장소 공개 코드, 기존 본사 데이터, 조회·부분 수정과 본사 관리자 권한을 검증한다.
+    @Test
+    void managesLocationsByPublicCode() throws Exception {
+        try (var admin = new Browser(); var staff = new Browser()) {
+            var token = loginAdmin(admin);
+            var path = "/api/v1/admin/locations";
+            assertThat(readCatalog(admin, path + "/HQ").path("type").asString()).isEqualTo("HEAD_OFFICE");
+            var warehouse = created(admin, path, token, Map.of("code", "LOC-WH", "name", "A 물류센터", "type", "WAREHOUSE"));
+            var shop = created(admin, path, token, Map.of("code", "LOC-SHOP", "name", "B 매장", "type", "STORE"));
+            assertThat(warehouse.path("id").asString()).isEqualTo("LOC-WH");
+            assertThat(shop.path("type").asString()).isEqualTo("STORE");
+            var page = readCatalog(admin, path + "?q=LOC-&size=1");
+            assertThat(page.path("items").get(0).path("code").asString()).isEqualTo("LOC-WH");
+            assertThat(page.path("hasNext").asBoolean()).isTrue();
+            assertThat(readCatalog(admin, path + "?q=LOC-&size=1&page=1").path("items").get(0).path("code").asString())
+                    .isEqualTo("LOC-SHOP");
+
+            var detail = path + "/LOC-WH";
+            assertError(write(admin, "POST", path, token, Map.of("code", "LOC-WH", "name", "중복", "type", "WAREHOUSE")),
+                    409, "DUPLICATE_RESOURCE");
+            assertError(write(admin, "POST", path, token, Map.of("code", "LOC-BAD", "name", "오류", "type", "OFFICE")),
+                    400, "VALIDATION_FAILED");
+            assertError(write(admin, "PATCH", detail, token, Map.of("type", "STORE")), 400, "VALIDATION_FAILED");
+            assertError(write(admin, "PATCH", detail, null, Map.of("active", false)), 403, "CSRF_INVALID");
+            assertError(admin.send("GET", path + "/MISSING", null, null), 404, "NOT_FOUND");
+            assertThat(login(staff, csrf(staff), "staff", PASSWORD).statusCode()).isEqualTo(200);
+            assertError(staff.send("GET", detail, null, null), 403, "FORBIDDEN");
+
+            assertThat(write(admin, "PATCH", detail, token, Map.of("name", "수정 창고", "active", false)).statusCode())
+                    .isEqualTo(200);
+            var stored = readCatalog(admin, detail);
+            assertThat(stored.path("name").asString()).isEqualTo("수정 창고");
+            assertThat(stored.path("active").asBoolean()).isFalse();
+            assertThat(stored.path("code").asString()).isEqualTo("LOC-WH");
+            assertThat(stored.path("type").asString()).isEqualTo("WAREHOUSE");
+            assertThat(jdbc.sql("""
+                    SELECT operation FROM audit_log WHERE target_type = 'LOCATION' AND target_identifier = 'LOC-WH' ORDER BY id
+                    """).query(String.class).list()).containsExactly("LOCATION_CREATE", "LOCATION_UPDATE");
+        }
+    }
+
     // 거래처의 검색·페이지·저장·감사를 확인하고 규칙에 어긋나는 변경을 거절한다.
     @Test
     void managesSuppliersThroughTheCatalogContract() throws Exception {

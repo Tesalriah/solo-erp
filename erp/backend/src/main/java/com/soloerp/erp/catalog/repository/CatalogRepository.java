@@ -76,7 +76,7 @@ public class CatalogRepository {
         }
         var query = entities.createNativeQuery(sql + " ORDER BY name, id LIMIT :limit OFFSET :offset", kind.type);
         if (search.q() != null) {
-            query.setParameter("term", pattern(search.q()));
+            query.setParameter("term", search.likePattern());
         }
         List<?> rows = query.setParameter("limit", search.size() + 1).setParameter("offset", search.offset()).getResultList();
         return rows.stream().map(ReferenceCode.class::cast).toList();
@@ -110,7 +110,7 @@ public class CatalogRepository {
         sql.append(" ORDER BY p.name, p.id LIMIT :limit OFFSET :offset");
         var query = entities.createNativeQuery(sql.toString(), Product.class);
         if (search.q() != null) {
-            query.setParameter("term", pattern(search.q()));
+            query.setParameter("term", search.likePattern());
         }
         if (input.categoryId() != null) {
             query.setParameter("categoryId", input.categoryId());
@@ -154,9 +154,5 @@ public class CatalogRepository {
 
     public void add(Object entity) {
         entities.persist(entity);
-    }
-
-    private static String pattern(String q) {
-        return "%" + q.toLowerCase(Locale.ROOT).replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%";
     }
 }
