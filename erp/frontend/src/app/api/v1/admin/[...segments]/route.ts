@@ -7,9 +7,9 @@ type Context = { params: Promise<{ segments: string[] }> };
 const referenceCollections = new Set(["categories", "seasons", "suppliers", "locations"]);
 const numericId = /^[1-9][0-9]{0,18}$/;
 const publicCode = /^[A-Za-z0-9_-]{1,64}$/;
-const queryNames = ["q", "page", "size", "categoryId", "seasonId", "active", "lowStockOnly", "locationId", "skuId", "status", "externalTransactionId", "referenceId", "from", "to"];
+const queryNames = ["q", "page", "size", "categoryId", "seasonId", "active", "lowStockOnly", "locationId", "skuId", "status", "externalTransactionId", "referenceId", "from", "to", "supplierId", "purchaseOrderId"];
 
-// 직원 세션으로 호출할 수 있는 기준정보 메서드와 경로만 전달한다.
+// 직원 세션이 쓰는 허용된 ERP 업무 경로와 메서드만 전달한다.
 function catalogPath(method: string, segments: string[]) {
   const [collection, id, child] = segments;
   if (referenceCollections.has(collection) || collection === "products") {
@@ -27,7 +27,12 @@ function catalogPath(method: string, segments: string[]) {
     if (segments.length === 3 && method === "GET") return segments.join("/");
     if (segments.length === 4 && method === "PUT" && segments[3] === "safety-stock") return segments.join("/");
   }
-  if (collection === "shipments") {
+  if (collection === "purchase-orders") {
+    if (segments.length === 1 && (method === "GET" || method === "POST")) return collection;
+    if (segments.length === 2 && publicCode.test(id) && (method === "GET" || method === "PATCH")) return segments.join("/");
+    if (segments.length === 3 && publicCode.test(id) && child === "actions" && method === "POST") return segments.join("/");
+  }
+  if (collection === "shipments" || collection === "receipts") {
     if (segments.length === 1 && (method === "GET" || method === "POST")) return collection;
     if (segments.length === 2 && method === "GET" && publicCode.test(id)) return segments.join("/");
   }
@@ -63,8 +68,8 @@ async function forward(request: NextRequest, { params }: Context) {
 
   try {
     const search = query.size ? "?" + query.toString() : "";
-    const isShipment = path === "shipments" || path.startsWith("shipments/");
-    const result = await fetchErp((isShipment ? "/api/v1/" : "/api/v1/admin/") + path + search, {
+    const localOperations = ["shipments", "purchase-orders", "receipts"].includes(path.split("/")[0]);
+    const result = await fetchErp((localOperations ? "/api/v1/" : "/api/v1/admin/") + path + search, {
       method: request.method,
       headers,
       body: request.method === "GET" ? undefined : await request.text(),

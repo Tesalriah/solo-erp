@@ -219,13 +219,16 @@ public class PurchaseOrders {
     }
 
     public Page<PurchaseOrder> list(String employeeId, String supplierId, String status, Search page) {
-        requirePurchaser(employeeId);
+        boolean purchaser = canRead(employeeId);
         if (status != null && !STATUSES.contains(status)) {
             throw new ApiProblem(HttpStatus.BAD_REQUEST, "VALIDATION_FAILED", "발주 상태 값을 확인해 주세요.");
         }
 
         Long supplier = supplierId == null ? null : CatalogInput.id(supplierId, "supplierId");
-        var rows = purchases.list(supplier, status, page);
+        if (!purchaser && status != null && !"SUBMITTED".equals(status)) {
+            return new Page<>(List.of(), page.page(), page.size(), false);
+        }
+        var rows = purchases.list(supplier, purchaser ? status : "SUBMITTED", page);
         var visible = rows.stream().limit(page.size()).toList();
         var items = purchases.items(visible.stream().map(Draft::id).toList()).stream()
                 .collect(Collectors.groupingBy(Line::purchaseId, Collectors.mapping(Line::item, Collectors.toList())));
@@ -234,13 +237,24 @@ public class PurchaseOrders {
     }
 
     public PurchaseOrder detail(String employeeId, String code) {
-        requirePurchaser(employeeId);
+        boolean purchaser = canRead(employeeId);
         return purchases.byCode(CatalogInput.code(code, "purchaseOrderId"))
+                .filter(row -> purchaser || "SUBMITTED".equals(row.status()))
                 .map(this::details).orElseThrow(PurchaseOrders::missing);
     }
 
     private PurchaseOrder details(Draft row) {
         return row.response(purchases.items(List.of(row.id())).stream().map(Line::item).toList());
+    }
+
+    // 승인 전용 직원에게는 판단이 필요한 승인 대기 발주만 노출한다.
+    private boolean canRead(String employeeId) {
+        long employee = Long.parseLong(employeeId);
+        if (catalog.hasActivePermission(employee, MANAGE_PERMISSION)) {
+            return true;
+        }
+        requirePermission(employeeId, APPROVE_PERMISSION);
+        return false;
     }
 
     // 로그인 세션의 권한이 남아 있어도 실제 재직·계정·역할을 다시 확인한다.

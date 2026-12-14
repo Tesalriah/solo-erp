@@ -56,7 +56,8 @@ public class PurchaseOrderController {
 
     // 구매 담당자가 거래처와 진행 상태로 발주서를 검색한다.
     @GetMapping
-    @PreAuthorize("hasAuthority('PERMISSION_" + PurchaseOrders.MANAGE_PERMISSION + "')")
+    @PreAuthorize("hasAnyAuthority('PERMISSION_" + PurchaseOrders.MANAGE_PERMISSION + "', 'PERMISSION_"
+            + PurchaseOrders.APPROVE_PERMISSION + "')")
     public Page<PurchaseOrder> list(@RequestParam(required = false) String supplierId,
                                     @RequestParam(required = false) String status,
                                     @RequestParam(required = false) String page,
@@ -67,7 +68,8 @@ public class PurchaseOrderController {
 
     // 공개 발주 번호로 품목별 발주·입고·취소 수량과 잔량을 조회한다.
     @GetMapping("/{id}")
-    @PreAuthorize("hasAuthority('PERMISSION_" + PurchaseOrders.MANAGE_PERMISSION + "')")
+    @PreAuthorize("hasAnyAuthority('PERMISSION_" + PurchaseOrders.MANAGE_PERMISSION + "', 'PERMISSION_"
+            + PurchaseOrders.APPROVE_PERMISSION + "')")
     public PurchaseOrder detail(@PathVariable String id, @AuthenticationPrincipal StaffPrincipal staff) {
         return purchases.detail(staff.session().employeeId(), id);
     }

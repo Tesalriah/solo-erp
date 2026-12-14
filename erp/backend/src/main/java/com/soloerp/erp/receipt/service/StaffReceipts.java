@@ -15,6 +15,7 @@ import com.soloerp.erp.inventory.service.InventoryWrites;
 import com.soloerp.erp.inventory.service.StaffInventory;
 import com.soloerp.erp.inventory.service.StaffLocationAccess;
 import com.soloerp.erp.purchase.repository.PurchaseRepository;
+import com.soloerp.erp.receipt.dto.ReceivableOrder;
 import com.soloerp.erp.receipt.dto.Receipt;
 import com.soloerp.erp.receipt.dto.ReceiptCreate;
 import com.soloerp.erp.receipt.repository.ReceiptRepository;
@@ -129,6 +130,21 @@ public class StaffReceipts {
         }
         purchases.changeStatus(purchaseId, purchases.hasRemaining(purchaseId) ? "PARTIALLY_RECEIVED" : "RECEIVED");
         audit.recordSuccess("EMPLOYEE", Long.toString(employee), CONFIRM, "RECEIPT", receipt.code(), traceId);
+    }
+
+    public Page<ReceivableOrder> receivable(String employeeId, String orderCode, Search page) {
+        locations.require(employeeId, null, StaffInventory.READ_PERMISSION, RECEIVE_PERMISSION);
+        var rows = purchases.receivable(CatalogInput.code(orderCode, "purchaseOrderId"), page);
+        var visible = rows.stream().limit(page.size()).toList();
+        var lines = purchases.items(visible.stream().map(PurchaseRepository.Draft::id).toList()).stream()
+                .collect(Collectors.groupingBy(PurchaseRepository.Line::purchaseId, Collectors.mapping(line -> {
+                    var item = line.item();
+                    return new ReceivableOrder.Item(item.purchaseItemId(), item.skuId(), item.orderedQuantity(),
+                            item.receivedQuantity(), item.cancelledQuantity(), item.remainingQuantity());
+                }, Collectors.toList())));
+        var result = visible.stream().map(row -> new ReceivableOrder(row.code(), row.status(),
+                lines.getOrDefault(row.id(), List.of()))).toList();
+        return new Page<>(result, page.page(), page.size(), rows.size() > page.size());
     }
 
     public Page<Receipt> list(String employeeId, String locationCode, String orderCode, Search page) {

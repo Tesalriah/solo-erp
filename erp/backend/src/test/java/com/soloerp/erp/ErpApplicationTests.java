@@ -1320,6 +1320,9 @@ class ErpApplicationTests {
                         409, "STATE_CONFLICT");
                 var submitted = purchaseAction(buyer, approvalPath, workflowToken, "submit", "SUBMIT", null);
                 assertThat(body(submitted).path("status").asString()).isEqualTo("SUBMITTED");
+                // 승인 전용 직원은 판단할 대기 문서만 조회할 수 있다.
+                assertThat(readCatalog(approver, route + "/" + code).path("status").asString()).isEqualTo("SUBMITTED");
+                assertThat(readCatalog(approver, route + "?status=DRAFT").path("items").size()).isZero();
                 assertError(write(buyer, "PATCH", route + "/" + code, workflowToken, Map.of()), 409, "STATE_CONFLICT");
                 assertError(purchaseAction(buyer, approvalPath, workflowToken, "self-approve", "APPROVE", null),
                         403, "FORBIDDEN");
@@ -1336,6 +1339,7 @@ class ErpApplicationTests {
                 assertThat(List.of(one.statusCode(), two.statusCode())).containsExactlyInAnyOrder(200, 409);
                 var approved = body(one.statusCode() == 200 ? one : two);
                 assertThat(approved.path("approvedBy").asString()).isEqualTo(approvalId);
+                assertError(approver.send("GET", route + "/" + code, null, null), 404, "NOT_FOUND");
                 String winningKey = one.statusCode() == 200 ? "approve-1" : "approve-2";
                 assertThat(body(purchaseAction(approver, approvalPath, approverToken, winningKey, "APPROVE", "구매 자료 확인"))
                         .path("status").asString()).isEqualTo("APPROVED");
@@ -1452,6 +1456,14 @@ class ErpApplicationTests {
                     JOIN product_variant v ON v.id=i.product_variant_id WHERE o.order_number='PO-REC-RACE' ORDER BY v.sku_code
                     """).query(Long.class).list().stream().map(Object::toString).toList();
 
+            // 입고 화면에 필요한 잔량만 제공하고 매입단가와 거래처 정보는 제외한다.
+            String lookup = "/api/v1/receipts/eligible-purchase-orders?purchaseOrderId=PO-REC-RACE";
+            assertError(member.send("GET", lookup, null, null), 403, "FORBIDDEN");
+            var eligible = readCatalog(worker, lookup).path("items").get(0);
+            assertThat(eligible.path("purchaseOrderId").asString()).isEqualTo("PO-REC-RACE");
+            assertThat(eligible.path("supplierId").isMissingNode()).isTrue();
+            assertThat(eligible.path("items").get(0).path("unitCost").isMissingNode()).isTrue();
+            assertThat(eligible.path("items").get(0).path("remainingQuantity").asInt()).isEqualTo(10);
             var valid = receiptPayload("REQ-REC-ONE", "PO-REC-RACE", "REC-WH", items, List.of(4, 2));
             assertError(worker.send("POST", "/api/v1/receipts", null, valid, "receipt-csrf"), 403, "CSRF_INVALID");
             assertError(member.send("POST", "/api/v1/receipts", csrf(member), valid, "receipt-member"), 403, "FORBIDDEN");

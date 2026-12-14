@@ -157,6 +157,17 @@ public class PurchaseRepository {
         return query.query(PurchaseRepository::draft).list();
     }
 
+    public List<Draft> receivable(String code, Search page) {
+        String filter = code == null ? "" : " AND order_number=:code";
+        var query = jdbc.sql(PURCHASE + " WHERE status IN ('CONFIRMED','PARTIALLY_RECEIVED')" + filter
+                        + " ORDER BY requested_at DESC,id DESC LIMIT :limit OFFSET :offset")
+                .param("limit", page.size() + 1).param("offset", page.offset());
+        if (code != null) {
+            query.param("code", code);
+        }
+        return query.query(PurchaseRepository::draft).list();
+    }
+
     public void addLine(long purchase, long variant, PurchaseCreate.Item item) {
         jdbc.sql("""
                 INSERT INTO purchase_order_item (purchase_order_id,product_variant_id,ordered_quantity,unit_cost)
