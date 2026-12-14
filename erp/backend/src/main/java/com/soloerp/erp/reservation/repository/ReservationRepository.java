@@ -41,7 +41,7 @@ public class ReservationRepository {
     public record Candidate(long inventoryId, String skuCode) {
     }
 
-    public record Line(long reservationId, long inventoryId, String skuCode, int quantity) {
+    public record Line(long reservationId, long inventoryId, long variantId, String skuCode, int quantity) {
     }
 
     public Optional<Location> activeLocation(String code) {
@@ -74,7 +74,7 @@ public class ReservationRepository {
 
     public void purgeMemos() {
         jdbc.sql("""
-                DELETE FROM idempotency_record WHERE operation IN ('RESERVATION_CREATE','RESERVATION_RELEASE')
+                DELETE FROM idempotency_record WHERE operation IN ('RESERVATION_CREATE','RESERVATION_RELEASE','SALE_CONFIRM')
                 AND completed_at < UTC_TIMESTAMP(6) - INTERVAL 7 DAY ORDER BY completed_at LIMIT 300
                 """).update();
     }
@@ -189,12 +189,13 @@ public class ReservationRepository {
             return List.of();
         }
         return jdbc.sql("""
-                SELECT ri.reservation_id, i.id AS inventory_id, v.sku_code, ri.quantity
+                SELECT ri.reservation_id, i.id AS inventory_id, v.id AS variant_id, v.sku_code, ri.quantity
                 FROM inventory_reservation_item ri JOIN inventory i ON i.id=ri.inventory_id
                 JOIN product_variant v ON v.id=i.product_variant_id
                 WHERE ri.reservation_id IN (:ids) ORDER BY ri.reservation_id, v.id, i.location_id
                 """).param("ids", reservations).query((r, n) ->
-                new Line(r.getLong("reservation_id"), r.getLong("inventory_id"), r.getString("sku_code"), r.getInt("quantity"))).list();
+                new Line(r.getLong("reservation_id"), r.getLong("inventory_id"), r.getLong("variant_id"),
+                        r.getString("sku_code"), r.getInt("quantity"))).list();
     }
 
     public boolean release(long inventoryId, int quantity) {
@@ -204,20 +205,38 @@ public class ReservationRepository {
                 """).param("id", inventoryId).param("quantity", quantity).update() == 1;
     }
 
+    // 판매 확정과 출고에서 보유·예약 수량을 같은 행 갱신으로 차감한다.
+    public boolean consume(long inventoryId, int quantity) {
+        return jdbc.sql("""
+                UPDATE inventory SET on_hand_quantity=on_hand_quantity - :quantity,
+                                     reserved_quantity=reserved_quantity - :quantity
+                WHERE id=:id AND on_hand_quantity >= :quantity AND reserved_quantity >= :quantity
+                """).param("id", inventoryId).param("quantity", quantity).update() == 1;
+    }
+
+    public void settle(long reservationId, String status, Instant confirmedAt) {
+        jdbc.sql("UPDATE inventory_reservation SET status=:status, confirmed_at=:confirmed WHERE id=:id")
+                .param("id", reservationId).param("status", status).param("confirmed", utc(confirmedAt)).update();
+    }
+
     public void changeStatus(long reservationId, String status) {
         jdbc.sql("UPDATE inventory_reservation SET status=:status WHERE id=:id")
                 .param("id", reservationId).param("status", status).update();
     }
 
     public void history(long inventoryId, String event, String reservationId, int reservedDelta) {
+        history(inventoryId, event, reservationId, 0, reservedDelta);
+    }
+
+    public void history(long inventoryId, String event, String referenceId, int onHandDelta, int reservedDelta) {
         jdbc.sql("""
                 INSERT INTO inventory_history (inventory_id,event_type,reference_id,occurred_at,
                     on_hand_before,on_hand_after,reserved_before,reserved_after,defective_before,defective_after)
-                SELECT i.id,:event,:reservation,UTC_TIMESTAMP(6),i.on_hand_quantity,i.on_hand_quantity,
+                SELECT i.id,:event,:reference,UTC_TIMESTAMP(6),CAST(i.on_hand_quantity AS SIGNED) - :onHandDelta,i.on_hand_quantity,
                     CAST(i.reserved_quantity AS SIGNED) - :delta,i.reserved_quantity,i.defective_quantity,i.defective_quantity
                 FROM inventory i WHERE i.id=:id
-                """).param("id", inventoryId).param("event", event).param("reservation", reservationId)
-                .param("delta", reservedDelta).update();
+                """).param("id", inventoryId).param("event", event).param("reference", referenceId)
+                .param("onHandDelta", onHandDelta).param("delta", reservedDelta).update();
     }
 
     public List<String> expiredShopCodes() {

@@ -1,34 +1,27 @@
 package com.soloerp.erp.reservation.service;
 
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
-import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
 import java.util.UUID;
-import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 import com.soloerp.erp.catalog.dto.CatalogInput;
 import com.soloerp.erp.catalog.dto.CatalogInput.Search;
 import com.soloerp.erp.catalog.dto.CatalogResponse.Page;
 import com.soloerp.erp.integrationauth.security.ChannelAccess;
+import com.soloerp.erp.integrationauth.service.ChannelWrites;
 import com.soloerp.erp.reservation.dto.ReservationRequest;
 import com.soloerp.erp.reservation.dto.ReservationResponse;
 import com.soloerp.erp.reservation.repository.ReservationRepository;
 import com.soloerp.erp.reservation.repository.ReservationRepository.Row;
 import com.soloerp.erp.web.ApiProblem;
 
-import org.springframework.dao.PessimisticLockingFailureException;
 import org.springframework.http.HttpStatus;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.PlatformTransactionManager;
-import org.springframework.transaction.TransactionDefinition;
-import org.springframework.transaction.support.TransactionTemplate;
 
 import tools.jackson.databind.ObjectMapper;
 
@@ -39,34 +32,32 @@ public class ChannelReservations {
     private final ReservationRepository repo;
     private final ObjectMapper json;
     private final ReservationViews views;
-    private final TransactionTemplate writes;
+    private final ChannelWrites writes;
 
-    ChannelReservations(ReservationRepository repo, ObjectMapper json, PlatformTransactionManager manager, ReservationViews views) {
+    ChannelReservations(ReservationRepository repo, ObjectMapper json, ChannelWrites writes, ReservationViews views) {
         this.repo = repo;
         this.json = json;
         this.views = views;
-        this.writes = new TransactionTemplate(manager);
-        this.writes.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
-        this.writes.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        this.writes = writes;
     }
 
     public ReservationResponse create(Jwt jwt, String key, ReservationRequest input) {
         String source = source(jwt);
         String locationCode = ChannelAccess.requireLocation(jwt, input.locationId());
         var normalized = new ReservationRequest(input.reservationRequestId(), input.externalTransactionId(), locationCode, input.items());
-        return transact(() -> create(source, key(key), normalized));
+        return writes.transact(() -> create(source, ChannelWrites.key(key), normalized));
     }
 
     private ReservationResponse create(String source, String key, ReservationRequest input) {
-        String hash = hash(input);
+        String hash = writes.hash(input);
         var memo = repo.lockMemo(source, CREATE, key, hash);
-        verifyHash(hash, memo.hash());
+        ChannelWrites.verifyHash(hash, memo.hash());
         if (memo.result() != null) {
             return json.readValue(memo.result(), ReservationResponse.class);
         }
         var existing = repo.byRequest(source, input.reservationRequestId());
         if (existing.isPresent()) {
-            verifyHash(hash, existing.get().hash());
+            ChannelWrites.verifyHash(hash, existing.get().hash());
             return completeCreate(source, key, existing.get());
         }
 
@@ -88,7 +79,7 @@ public class ChannelReservations {
                 location.id(), now, source.equals("SHOP") ? now.plus(10, ChronoUnit.MINUTES) : null);
         var row = repo.byRequest(source, input.reservationRequestId()).orElseThrow(() ->
                 new ApiProblem(HttpStatus.CONFLICT, "STATE_CONFLICT", "같은 거래에 유효한 예약이 이미 있습니다."));
-        verifyHash(hash, row.hash());
+        ChannelWrites.verifyHash(hash, row.hash());
         if (code.equals(row.code())) {
             allocate(row, input.items());
         }
@@ -141,13 +132,13 @@ public class ChannelReservations {
     public void release(Jwt jwt, String code, String headerKey) {
         String source = source(jwt);
         String reservationId = CatalogInput.code(code, "reservationId");
-        String key = key(headerKey);
-        transact(() -> {
+        String key = ChannelWrites.key(headerKey);
+        writes.transact(() -> {
             var row = repo.byCode(source, reservationId, true).orElseThrow(ChannelReservations::missing);
             ChannelAccess.requireLocation(jwt, row.locationCode());
-            String hash = hash(row.code());
+            String hash = writes.hash(row.code());
             var memo = repo.lockMemo(source, RELEASE, key, hash);
-            verifyHash(hash, memo.hash());
+            ChannelWrites.verifyHash(hash, memo.hash());
             if (memo.result() == null) {
                 switch (row.status()) {
                     case "ACTIVE" -> close(row, isExpired(row, Instant.now()) ? "EXPIRED" : "RELEASED");
@@ -162,7 +153,7 @@ public class ChannelReservations {
     }
 
     public void expireShop(String reservationId) {
-        transact(() -> {
+        writes.transact(() -> {
             repo.byCode("SHOP", reservationId, true).filter(row -> isExpired(row, Instant.now()))
                     .ifPresent(row -> close(row, "EXPIRED"));
             return null;
@@ -179,19 +170,6 @@ public class ChannelReservations {
         repo.changeStatus(row.id(), status);
     }
 
-    private <T> T transact(Supplier<T> action) {
-        try {
-            return writes.execute(ignored -> action.get());
-        } catch (PessimisticLockingFailureException first) {
-            try {
-                // 프레임워크가 앞선 트랜잭션을 롤백한 뒤 새 트랜잭션으로 최대 한 번 재시도한다.
-                return writes.execute(ignored -> action.get());
-            } catch (PessimisticLockingFailureException second) {
-                throw new ApiProblem(HttpStatus.SERVICE_UNAVAILABLE, "SERVICE_UNAVAILABLE", "재고를 잠시 후 다시 확인해 주세요.");
-            }
-        }
-    }
-
     private static boolean isExpired(Row row, Instant now) {
         return row.status().equals("ACTIVE") && row.expiresAt() != null && !row.expiresAt().isAfter(now);
     }
@@ -202,27 +180,6 @@ public class ChannelReservations {
             throw new AccessDeniedException("예약 업무에 등록된 서비스 채널이 필요합니다.");
         }
         return source;
-    }
-
-    private String hash(Object input) {
-        try {
-            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(json.writeValueAsBytes(input)));
-        } catch (NoSuchAlgorithmException error) {
-            throw new IllegalStateException("요청 해시 알고리즘을 초기화할 수 없습니다.", error);
-        }
-    }
-
-    private static String key(String key) {
-        if (key == null || key.isBlank() || key.codePointCount(0, key.length()) > 64) {
-            throw new ApiProblem(HttpStatus.BAD_REQUEST, "VALIDATION_FAILED", "Idempotency-Key는 1자 이상 64자 이하입니다.");
-        }
-        return key;
-    }
-
-    private static void verifyHash(String expected, String actual) {
-        if (!expected.equals(actual)) {
-            throw new ApiProblem(HttpStatus.CONFLICT, "IDEMPOTENCY_CONFLICT", "같은 요청 식별자에 다른 내용이 등록돼 있습니다.");
-        }
     }
 
     private static ApiProblem missing() {

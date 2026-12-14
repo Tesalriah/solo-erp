@@ -8,6 +8,14 @@ public final class ChannelAccess {
     private ChannelAccess() {
     }
 
+    public static String requireSalesChannel(Jwt channel) {
+        String source = channel.getClaimAsString("source_system");
+        if (!"POS".equals(source) && !"SHOP".equals(source)) {
+            throw new AccessDeniedException("업무에 등록된 서비스 채널이 필요합니다.");
+        }
+        return source;
+    }
+
     public static String requireLocation(Jwt channel, String requested) {
         var locations = channel.getClaimAsStringList("locations");
         if (locations != null) {
