@@ -51,7 +51,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return response.json() as Promise<T>;
 }
 
-async function write<T>(path: string, method: "POST" | "PATCH", data: object) {
+async function write<T>(path: string, method: "POST" | "PATCH" | "PUT", data: object) {
   // 현재 세션의 CSRF 토큰을 요청할 때마다 가져오고 실패한 변경 요청은 자동 재전송하지 않는다.
   const token = await csrfToken();
   return request<T>(path, {
