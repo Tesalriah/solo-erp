@@ -4,24 +4,24 @@ import { ERP_SESSION_COOKIE } from "../../../../../auth/contract";
 import { fetchErp } from "../../../../../auth/server";
 
 type Context = { params: Promise<{ segments: string[] }> };
-const referenceCollections = new Set(["categories", "seasons", "suppliers"]);
+const referenceCollections = new Set(["categories", "seasons", "suppliers", "locations"]);
 const numericId = /^[1-9][0-9]{0,18}$/;
-const skuCode = /^[A-Za-z0-9_-]{1,64}$/;
+const publicCode = /^[A-Za-z0-9_-]{1,64}$/;
 const queryNames = ["q", "page", "size", "categoryId", "seasonId", "active"];
 
-// 직원 세션으로 호출할 수 있는 카탈로그 메서드와 경로만 전달한다.
+// 직원 세션으로 호출할 수 있는 기준정보 메서드와 경로만 전달한다.
 function catalogPath(method: string, segments: string[]) {
   const [collection, id, child] = segments;
   if (referenceCollections.has(collection) || collection === "products") {
     if (segments.length === 1 && (method === "GET" || method === "POST")) return collection;
-    if (segments.length === 2 && numericId.test(id) && (method === "GET" || method === "PATCH")) {
+    if (segments.length === 2 && (collection === "locations" ? publicCode : numericId).test(id) && (method === "GET" || method === "PATCH")) {
       return collection + "/" + id;
     }
     if (collection === "products" && segments.length === 3 && numericId.test(id) && child === "skus" && method === "POST") {
       return "products/" + id + "/skus";
     }
   }
-  if (collection === "skus" && segments.length === 2 && skuCode.test(id) && method === "PATCH") {
+  if (collection === "skus" && segments.length === 2 && publicCode.test(id) && method === "PATCH") {
     return "skus/" + id;
   }
   return null;

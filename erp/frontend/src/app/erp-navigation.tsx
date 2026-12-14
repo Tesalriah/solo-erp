@@ -9,17 +9,17 @@ export const erpWorkspaceLayout = "grid min-h-0 flex-1 grid-rows-[auto_1fr] md:g
 
 const itemClass = "block w-full rounded-md px-[9px] py-[7px] text-left outline-brand hover:bg-dashboard-active";
 
-export function ErpNavigation({ current, onStatistics }: { current: "home" | "catalog"; onStatistics?: () => void }) {
+export function ErpNavigation({ current, onStatistics }: { current: "home" | "catalog" | "organization"; onStatistics?: () => void }) {
   return (
     <nav aria-label="ERP 업무 메뉴" className="min-w-0 border-b border-outline bg-white md:border-r md:border-b-0">
       <ul className="flex gap-0.5 overflow-x-auto px-[9px] py-2 text-xs leading-[18.6px] text-dashboard-menu md:flex-col md:overflow-visible md:py-[17px]">
         {menu.map((entry, index) => {
-          const page = index === 0 ? "home" : index === 1 ? "catalog" : null;
+          const page = index === 0 ? "home" : index === 1 ? "catalog" : index === 2 ? "organization" : null;
           const active = page === current;
           return (
             <li key={entry} className="shrink-0 whitespace-nowrap md:shrink">
               {page ? (
-                <Link href={page === "home" ? "/" : "/catalog"} aria-current={active ? "page" : undefined}
+                <Link href={page === "home" ? "/" : "/" + page} aria-current={active ? "page" : undefined}
                   className={itemClass + (active ? " bg-dashboard-active font-extrabold text-dashboard-active-text" : "")}>
                   {entry}
                 </Link>

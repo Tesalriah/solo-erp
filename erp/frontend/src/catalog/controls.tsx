@@ -18,11 +18,11 @@ export function Field({ label, children }: { label: string; children: ReactNode 
   );
 }
 
-export function CatalogNotice({ error, duplicate, retry }: { error: unknown; duplicate?: string; retry?: () => void }) {
+export function CatalogNotice({ error, duplicate, permission, retry }: { error: unknown; duplicate?: string; permission?: string; retry?: () => void }) {
   const expired = isCatalogSessionExpired(error);
   return (
     <div role="alert" className="rounded-[7px] border border-danger/20 bg-danger-soft px-3 py-2 text-sm text-danger">
-      <p>{describeCatalogError(error, duplicate)}</p>
+      <p>{describeCatalogError(error, duplicate, permission)}</p>
       {expired ? <Link href="/login" className="mt-2 inline-block font-bold underline">로그인 화면으로 이동</Link>
         : retry && <button type="button" className="mt-2 cursor-pointer font-bold underline" onClick={retry}>다시 시도</button>}
     </div>
