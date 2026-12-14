@@ -13,6 +13,7 @@ import com.soloerp.erp.catalog.entity.Product;
 import com.soloerp.erp.catalog.entity.ProductSku;
 import com.soloerp.erp.catalog.entity.ReferenceCode;
 import com.soloerp.erp.catalog.entity.Season;
+import com.soloerp.erp.catalog.entity.Supplier;
 
 import jakarta.persistence.EntityManager;
 import jakarta.persistence.LockModeType;
@@ -33,7 +34,8 @@ public class CatalogRepository {
     /** 테이블 이름은 내부 열거형으로만 선택한다. */
     public enum ReferenceKind {
         CATEGORY("category", Category.class, Category::new),
-        SEASON("season", Season.class, Season::new);
+        SEASON("season", Season.class, Season::new),
+        SUPPLIER("supplier", Supplier.class, Supplier::new);
 
         private final String table;
         private final Class<? extends ReferenceCode> type;

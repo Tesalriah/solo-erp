@@ -9,18 +9,19 @@ import {
 import { CatalogNotice, formatWon, outlineButton, primaryButton, textLink } from "./controls";
 import { ProductForm, ReferenceForm, SkuForm } from "./forms";
 
-export type References = Record<ReferenceKind, Reference[]>;
+export type References = Record<Exclude<ReferenceKind, "suppliers">, Reference[]>;
 
 export type EditorView =
   | { kind: "read-product"; id: string; skuId?: string }
   | { kind: "product"; product: Product }
   | { kind: "product-form"; product?: Product }
   | { kind: "sku-form"; product: Product; sku?: Sku }
-  | { kind: "references"; resource: ReferenceKind }
+  | { kind: "references"; resource: keyof References }
   | { kind: "read-reference"; resource: ReferenceKind; id: string }
+  | { kind: "supplier"; item: Reference }
   | { kind: "reference-form"; resource: ReferenceKind; item?: Reference };
 
-export const referenceLabels: Record<ReferenceKind, string> = { categories: "카테고리", seasons: "시즌" };
+export const referenceLabels: Record<ReferenceKind, string> = { categories: "카테고리", seasons: "시즌", suppliers: "거래처" };
 
 function title(view: EditorView | null) {
   if (!view) return "";
@@ -29,6 +30,7 @@ function title(view: EditorView | null) {
     case "product-form": return view.product ? "상품 수정" : "상품 등록";
     case "sku-form": return view.sku ? "SKU 수정" : "SKU 등록";
     case "references": return referenceLabels[view.resource] + " 관리";
+    case "supplier": return "거래처 상세";
     case "read-reference": return referenceLabels[view.resource] + " 상세";
     case "reference-form": return referenceLabels[view.resource] + (view.item ? " 수정" : " 등록");
   }
@@ -70,7 +72,7 @@ export function CatalogEditor({ view, references, onChange, onSaved }: {
         return sku ? { kind: "sku-form", product, sku } : { kind: "product", product };
       }
       const item = await getReference(view.resource, view.id, controller.signal);
-      return { kind: "reference-form", resource: view.resource, item };
+      return view.resource === "suppliers" ? { kind: "supplier", item } : { kind: "reference-form", resource: view.resource, item };
     };
     read().then((next) => {
       if (!controller.signal.aborted) onChange(next);
@@ -104,7 +106,7 @@ export function CatalogEditor({ view, references, onChange, onSaved }: {
   }
 
   const close = () => { if (!submitting.current) change(null); };
-  const refName = (resource: ReferenceKind, id: string | null) =>
+  const refName = (resource: keyof References, id: string | null) =>
     references[resource].find((entry) => entry.id === id)?.name ?? (id === null ? "없음" : id);
 
   return (
@@ -193,17 +195,33 @@ export function CatalogEditor({ view, references, onChange, onSaved }: {
           </ul>
         </section>
       )}
+      {view?.kind === "supplier" && (
+        <div className="grid gap-4 text-sm">
+          <dl className="grid gap-3 rounded-[7px] border border-outline p-3 sm:grid-cols-2">
+            <div className="sm:col-span-2">
+              <dt className="text-xs text-muted">거래처 이름</dt><dd className="font-bold break-words">{view.item.name}</dd>
+            </div>
+            <div><dt className="text-xs text-muted">거래처 코드</dt><dd className="break-all">{view.item.code}</dd></div>
+            <div><dt className="text-xs text-muted">상태</dt><dd>{view.item.active ? "활성" : "비활성"}</dd></div>
+          </dl>
+          <div className="flex justify-end">
+            <button type="button" className={primaryButton}
+              onClick={() => change({ kind: "reference-form", resource: "suppliers", item: view.item })}>거래처 수정</button>
+          </div>
+        </div>
+      )}
       {view?.kind === "reference-form" && (
         <ReferenceForm reference={view.item} label={referenceLabels[view.resource]} pending={pending}
-          onBack={() => change({ kind: "references", resource: view.resource })}
+          onBack={() => {
+            if (view.resource === "suppliers") change(view.item ? { kind: "supplier", item: view.item } : null);
+            else change({ kind: "references", resource: view.resource });
+          }}
           onSave={(data) => void save(view.resource, async () => {
-            if (view.item) {
-              await updateReference(view.resource, view.item.id, changed(view.item, { name: data.name, active: data.active }));
-            } else {
-              await createReference(view.resource, { code: data.code, name: data.name });
-            }
-            return { kind: "references", resource: view.resource };
-          }, "이미 등록된 기준정보 코드입니다.")} />
+            const item = view.item
+              ? await updateReference(view.resource, view.item.id, changed(view.item, { name: data.name, active: data.active }))
+              : await createReference(view.resource, { code: data.code, name: data.name });
+            return view.resource === "suppliers" ? { kind: "supplier", item } : { kind: "references", resource: view.resource };
+          }, view.resource === "suppliers" ? "이미 등록된 거래처 코드입니다." : "이미 등록된 기준정보 코드입니다.")} />
       )}
     </dialog>
   );

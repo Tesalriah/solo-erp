@@ -39,7 +39,7 @@ public abstract class CatalogReferenceController {
         this.kind = kind;
     }
 
-    // 상품 선택에 사용할 카테고리 또는 시즌을 코드·이름으로 검색한다.
+    // 기준정보를 코드와 이름으로 검색한다.
     @GetMapping
     public Page<RefCode> list(@RequestParam(required = false) String q,
                               @RequestParam(required = false) String page, @RequestParam(required = false) String size,
@@ -47,14 +47,14 @@ public abstract class CatalogReferenceController {
         return catalog.listReferences(kind, Search.from(q, page, size), staff.session().employeeId());
     }
 
-    // 상품에 연결할 기준정보의 ID와 현재 활성 상태를 조회한다.
+    // 기준정보의 상세 값과 현재 활성 상태를 조회한다.
     @GetMapping("/{id}")
     public RefCode detail(@PathVariable String id,
                           @AuthenticationPrincipal StaffPrincipal staff) {
         return catalog.getReference(kind, id, staff.session().employeeId());
     }
 
-    // 카테고리나 시즌 코드를 등록하고 상품 입력에 사용할 ID를 반환한다.
+    // 업무 코드로 기준정보를 등록하고 다른 업무에서 참조할 ID를 반환한다.
     @PostMapping(consumes = MediaType.APPLICATION_JSON_VALUE)
     @io.swagger.v3.oas.annotations.parameters.RequestBody(required = true,
             content = @Content(schema = @Schema(implementation = RefCreate.class)))
