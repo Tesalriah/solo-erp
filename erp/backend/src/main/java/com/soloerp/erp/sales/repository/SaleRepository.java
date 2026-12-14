@@ -50,6 +50,15 @@ public class SaleRepository {
                 .param("recognized", source.equals("POS") ? utc(now) : null).param("hash", hash).update();
     }
 
+    // 주문 출고 시점에만 Shop 판매의 매출 인식과 출고 시각을 함께 확정한다.
+    public boolean markShipped(long reservationId, Instant at) {
+        return jdbc.sql("""
+                UPDATE sales SET shipped_at=:at,recognized_at=:at
+                WHERE reservation_id=:reservation AND source_system='SHOP' AND sale_code IS NOT NULL
+                    AND confirmed_at IS NOT NULL AND shipped_at IS NULL
+                """).param("at", utc(at)).param("reservation", reservationId).update() == 1;
+    }
+
     public void addLine(long saleId, long variantId, SaleLine item) {
         jdbc.sql("""
                 INSERT INTO sales_item (sales_id,product_variant_id,external_item_id,sku_code,product_name,

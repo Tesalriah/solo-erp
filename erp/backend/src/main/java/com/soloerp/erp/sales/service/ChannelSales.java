@@ -11,7 +11,7 @@ import com.soloerp.erp.catalog.dto.CatalogInput;
 import com.soloerp.erp.catalog.dto.CatalogInput.Search;
 import com.soloerp.erp.catalog.dto.CatalogResponse.Page;
 import com.soloerp.erp.integrationauth.security.ChannelAccess;
-import com.soloerp.erp.integrationauth.service.ChannelWrites;
+import com.soloerp.erp.inventory.service.InventoryWrites;
 import com.soloerp.erp.reservation.repository.ReservationRepository;
 import com.soloerp.erp.reservation.repository.ReservationRepository.Line;
 import com.soloerp.erp.sales.dto.IntegratedSale;
@@ -35,10 +35,10 @@ public class ChannelSales {
 
     private final SaleRepository sales;
     private final ReservationRepository reservations;
-    private final ChannelWrites writes;
+    private final InventoryWrites writes;
     private final ObjectMapper json;
 
-    ChannelSales(SaleRepository sales, ReservationRepository reservations, ChannelWrites writes, ObjectMapper json) {
+    ChannelSales(SaleRepository sales, ReservationRepository reservations, InventoryWrites writes, ObjectMapper json) {
         this.sales = sales;
         this.reservations = reservations;
         this.writes = writes;
@@ -50,13 +50,13 @@ public class ChannelSales {
         String location = ChannelAccess.requireLocation(channel, input.locationId());
         var normalized = new SaleConfirm(input.externalTransactionId(), input.reservationId(), location,
                 input.paymentId(), input.paidAt(), input.items());
-        return writes.transact(() -> confirm(source, ChannelWrites.key(headerKey), normalized));
+        return writes.transact(() -> confirm(source, InventoryWrites.key(headerKey), normalized));
     }
 
     private IntegratedSale confirm(String source, String key, SaleConfirm input) {
         String hash = writes.hash(input);
         var memo = reservations.lockMemo(source, CONFIRM, key, hash);
-        ChannelWrites.verifyHash(hash, memo.hash());
+        InventoryWrites.verifyHash(hash, memo.hash());
         if (memo.result() != null) {
             return json.readValue(memo.result(), IntegratedSale.class);
         }
@@ -72,7 +72,7 @@ public class ChannelSales {
 
         var existing = sales.byExternal(source, input.externalTransactionId());
         if (existing.isPresent()) {
-            ChannelWrites.verifyHash(hash, existing.get().hash());
+            InventoryWrites.verifyHash(hash, existing.get().hash());
             return complete(source, key, existing.get());
         }
 
