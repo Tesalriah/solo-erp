@@ -5,6 +5,7 @@ import { useEffect, useRef, useState } from "react";
 import type { Page } from "../catalog/api";
 import { CatalogNotice, CatalogPagination, field, outlineButton, textLink } from "../catalog/controls";
 import { getReservation, listReservations, type Reservation, type ReservationStatus } from "./api";
+import { inventoryDate } from "./format";
 
 const permission = "담당 장소의 예약을 조회할 권한이 없습니다.";
 const labels: Record<ReservationStatus, string> = {
@@ -15,16 +16,6 @@ const labels: Record<ReservationStatus, string> = {
   EXPIRED: "만료",
 };
 const headings = ["예약 ID", "원거래 ID", "장소", "상태", "생성 시각", "만료 시각"];
-const dates = new Intl.DateTimeFormat("ko-KR", {
-  timeZone: "Asia/Seoul",
-  dateStyle: "short",
-  timeStyle: "medium",
-});
-
-function date(value: string | null) {
-  return value ? dates.format(new Date(value)) : "—";
-}
-
 type Detail = { id: string; data?: Reservation; failure?: { cause: unknown } };
 
 export function ReservationPanel({ locationCode }: { locationCode?: string }) {
@@ -104,7 +95,7 @@ export function ReservationPanel({ locationCode }: { locationCode?: string }) {
                       <th scope="row" className="px-[13px] py-[10px]"><button className={textLink + " text-left break-all"}
                         type="button" onClick={() => setDetail({ id: reservation.reservationId })}>{reservation.reservationId}</button></th>
                       {[reservation.externalTransactionId, reservation.locationId, labels[reservation.status],
-                        date(reservation.createdAt), date(reservation.expiresAt)].map((value, index) =>
+                        inventoryDate(reservation.createdAt), inventoryDate(reservation.expiresAt)].map((value, index) =>
                         <td key={headings[index + 1]} className="px-[13px] py-[10px]">{value}</td>)}
                     </tr>
                   ))}
@@ -130,7 +121,7 @@ export function ReservationPanel({ locationCode }: { locationCode?: string }) {
           <dl className="grid grid-cols-2 gap-3 rounded-[7px] border border-outline p-3 text-sm">
             {[["예약 ID", record.reservationId], ["예약 요청 ID", record.reservationRequestId],
               ["원거래 ID", record.externalTransactionId], ["장소", record.locationId], ["상태", labels[record.status]],
-              ["생성 시각", date(record.createdAt)], ["만료 시각", date(record.expiresAt)]].map(([label, value]) => (
+              ["생성 시각", inventoryDate(record.createdAt)], ["만료 시각", inventoryDate(record.expiresAt)]].map(([label, value]) => (
               <div key={label}><dt className="text-xs text-muted">{label}</dt><dd className="break-words">{value}</dd></div>
             ))}
           </dl>

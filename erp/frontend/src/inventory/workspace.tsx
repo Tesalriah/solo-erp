@@ -5,6 +5,7 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import type { Page } from "../catalog/api";
 import { CatalogNotice, CatalogPagination, Field, field, outlineButton, primaryButton, selectedButton, textLink } from "../catalog/controls";
 import { getStock, listStock, setSafetyStock, type Stock } from "./api";
+import { HistoryPanel } from "./history-panel";
 import { ReservationPanel } from "./reservation-panel";
 
 type View = { kind: "load"; stock: Stock; edit: boolean } | { kind: "detail" | "edit"; stock: Stock };
@@ -18,7 +19,8 @@ function status(stock: Stock) {
 }
 
 export function InventoryWorkspace({ locationCode }: { locationCode?: string }) {
-  const [tab, setTab] = useState<"stock" | "reservations">("stock");
+  const [tab, setTab] = useState<"stock" | "reservations" | "history">("stock");
+  const [historySku, setHistorySku] = useState("");
   const [query, setQuery] = useState({ sku: "", low: false, page: 0, revision: 0 });
   const [draft, setDraft] = useState("");
   const [result, setResult] = useState<{ query: typeof query; data?: Page<Stock>; failure?: { cause: unknown } }>();
@@ -100,7 +102,7 @@ export function InventoryWorkspace({ locationCode }: { locationCode?: string }) 
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-[26px] leading-[33.8px] font-bold tracking-[-0.045em]">재고 · 예약 · 이력</h1>
-          <p className="mt-1 text-xs text-muted">{tab === "stock" ? "SKU와 장소별 재고" : "담당 장소의 채널 예약"}</p>
+          <p className="mt-1 text-xs text-muted">{{ stock: "SKU와 장소별 재고", reservations: "담당 장소의 채널 예약", history: "담당 장소의 재고 수량 변경" }[tab]}</p>
         </div>
         {tab === "stock" && <button type="button" className={primaryButton} disabled={!target}
           onClick={() => { if (target) select(target, true); }}>안전재고 설정</button>}
@@ -110,9 +112,12 @@ export function InventoryWorkspace({ locationCode }: { locationCode?: string }) 
           aria-pressed={tab === "stock"} onClick={() => setTab("stock")}>재고</button>
         <button type="button" className={tab === "reservations" ? selectedButton : outlineButton}
           aria-pressed={tab === "reservations"} onClick={() => setTab("reservations")}>예약</button>
-        <button type="button" className={outlineButton} disabled title="변경 이력 화면 준비 중">변경 이력</button>
+        <button type="button" className={tab === "history" ? selectedButton : outlineButton}
+          aria-pressed={tab === "history"} onClick={() => { setHistorySku(""); setTab("history"); }}>변경 이력</button>
       </div>
-      {tab === "reservations" ? <ReservationPanel locationCode={locationCode} /> : (
+      {tab === "reservations" && <ReservationPanel locationCode={locationCode} />}
+      {tab === "history" && <HistoryPanel key={historySku} locationCode={locationCode} initialSku={historySku} />}
+      {tab === "stock" && (
         <>
           {saved && <p role="status" className="mt-3 text-sm font-bold text-dashboard-active-text">안전재고를 저장했습니다.</p>}
           <form className="mt-[14px] flex flex-wrap items-center gap-[7px]" role="search" aria-label="장소별 재고 검색"
@@ -152,6 +157,9 @@ export function InventoryWorkspace({ locationCode }: { locationCode?: string }) 
           </section>
           {shown?.data && <div className="mt-3 flex justify-end"><CatalogPagination label="장소별 재고 페이지"
             page={shown.data.page} hasNext={shown.data.hasNext} onPage={(page) => setQuery((q) => ({ ...q, page }))} /></div>}
+
+          <button type="button" className={primaryButton + " mt-3"} disabled={!target}
+            onClick={() => { if (target) { setHistorySku(target.skuId); setTab("history"); } }}>원거래 이력 조회</button>
 
           <dialog ref={dialog} aria-labelledby="stock-dialog-title" onCancel={(event) => { event.preventDefault(); change(null); }}
             className="fixed inset-0 m-auto max-h-[calc(100dvh-2rem)] w-[calc(100%-2rem)] max-w-xl overflow-y-auto rounded-[10px] border border-outline bg-white p-5 text-ink shadow-lg backdrop:bg-ink/35">

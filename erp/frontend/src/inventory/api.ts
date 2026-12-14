@@ -54,3 +54,28 @@ export function listReservations(externalId: string, status: string, page: numbe
 export function getReservation(id: string, signal: AbortSignal) {
   return requestAdmin<Reservation>("inventory-reservations/" + encodeURIComponent(id), { signal });
 }
+
+type StockAmounts = { onHand: number; reserved: number; defective: number };
+
+export type StockHistory = {
+  eventId: string;
+  skuId: string;
+  locationId: string;
+  eventType: string;
+  referenceId: string;
+  occurredAt: string;
+  before: StockAmounts;
+  after: StockAmounts;
+};
+
+export type StockHistoryFilter = { sku: string; reference: string; from: string; to: string; page: number };
+
+export function listStockHistory(filter: StockHistoryFilter, signal: AbortSignal) {
+  const query = new URLSearchParams({ page: String(filter.page), size: "20" });
+  if (filter.sku) query.set("skuId", filter.sku);
+  if (filter.reference) query.set("referenceId", filter.reference);
+  // 운영 화면의 한국 날짜를 API의 포함 경계로 변환해 종료일 전체를 조회한다.
+  if (filter.from) query.set("from", filter.from + "T00:00:00+09:00");
+  if (filter.to) query.set("to", filter.to + "T23:59:59.999999+09:00");
+  return requestAdmin<Page<StockHistory>>("inventory-history?" + query, { signal });
+}
