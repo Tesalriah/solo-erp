@@ -7,7 +7,7 @@ type Context = { params: Promise<{ segments: string[] }> };
 const referenceCollections = new Set(["categories", "seasons", "suppliers", "locations"]);
 const numericId = /^[1-9][0-9]{0,18}$/;
 const publicCode = /^[A-Za-z0-9_-]{1,64}$/;
-const queryNames = ["q", "page", "size", "categoryId", "seasonId", "active", "lowStockOnly", "locationId", "skuId", "status", "externalTransactionId"];
+const queryNames = ["q", "page", "size", "categoryId", "seasonId", "active", "lowStockOnly", "locationId", "skuId", "status", "externalTransactionId", "referenceId", "from", "to"];
 
 // 직원 세션으로 호출할 수 있는 기준정보 메서드와 경로만 전달한다.
 function catalogPath(method: string, segments: string[]) {
@@ -27,6 +27,7 @@ function catalogPath(method: string, segments: string[]) {
     if (segments.length === 3 && method === "GET") return segments.join("/");
     if (segments.length === 4 && method === "PUT" && segments[3] === "safety-stock") return segments.join("/");
   }
+  if (collection === "inventory-history" && method === "GET" && segments.length === 1) return collection;
   if (collection === "inventory-reservations" && method === "GET") {
     if (segments.length === 1 || (segments.length === 2 && publicCode.test(id))) return segments.join("/");
   }
