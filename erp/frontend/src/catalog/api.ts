@@ -117,11 +117,11 @@ export function updateReference(kind: ReferenceKind, id: string, input: Partial<
   return write<Reference>(kind + "/" + encodeURIComponent(id), "PATCH", input);
 }
 
-export function describeCatalogError(error: unknown, duplicate = "이미 등록된 값입니다.") {
+export function describeCatalogError(error: unknown, duplicate = "이미 등록된 값입니다.", permission = "상품 기준정보 관리 권한이 없습니다.") {
   if (error instanceof CatalogError) {
     if (error.status === 401) return "로그인 세션이 만료되었습니다. 다시 로그인해 주세요.";
     if (error.code === "CSRF_INVALID") return "보안 확인에 실패했습니다. 다시 저장해 주세요.";
-    if (error.status === 403) return "상품 기준정보 관리 권한이 없습니다.";
+    if (error.status === 403) return permission;
     if (error.status === 409) return duplicate;
     if (error.status === 400) return error.message || "입력한 값을 확인해 주세요.";
     if (error.status === 404) return "선택한 기준정보를 찾을 수 없습니다. 목록을 다시 확인해 주세요.";
@@ -132,3 +132,5 @@ export function describeCatalogError(error: unknown, duplicate = "이미 등록�
 export function isCatalogSessionExpired(error: unknown) {
   return error instanceof CatalogError && error.status === 401;
 }
+
+export { request as requestAdmin, write as writeAdmin };
