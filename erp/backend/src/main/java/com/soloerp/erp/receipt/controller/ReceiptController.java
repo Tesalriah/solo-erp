@@ -4,6 +4,7 @@ import com.soloerp.erp.auth.security.StaffPrincipal;
 import com.soloerp.erp.catalog.dto.CatalogInput.Search;
 import com.soloerp.erp.catalog.dto.CatalogResponse.Page;
 import com.soloerp.erp.inventory.service.StaffInventory;
+import com.soloerp.erp.receipt.dto.ReceivableOrder;
 import com.soloerp.erp.receipt.dto.Receipt;
 import com.soloerp.erp.receipt.dto.ReceiptCreate;
 import com.soloerp.erp.receipt.service.StaffReceipts;
@@ -52,6 +53,17 @@ public class ReceiptController {
                            HttpServletResponse response) {
         return receipts.confirm(staff.session().employeeId(), key, ReceiptCreate.from(body),
                 response.getHeader(TraceIdFilter.TRACE_HEADER));
+    }
+
+    // 입고 담당자에게 확정 발주의 품목 및 남은 수량만 표시한다.
+    @GetMapping("/eligible-purchase-orders")
+    @PreAuthorize("hasAuthority('PERMISSION_" + StaffInventory.READ_PERMISSION + "') and hasAuthority('PERMISSION_"
+            + StaffReceipts.RECEIVE_PERMISSION + "')")
+    public Page<ReceivableOrder> receivable(@RequestParam(required = false) String purchaseOrderId,
+                                           @RequestParam(required = false) String page,
+                                           @RequestParam(required = false) String size,
+                                           @AuthenticationPrincipal StaffPrincipal staff) {
+        return receipts.receivable(staff.session().employeeId(), purchaseOrderId, Search.from(null, page, size));
     }
 
     // 장소 배정이 유효한 재고 담당자가 해당 장소의 입고를 발주 번호로 조회한다.
