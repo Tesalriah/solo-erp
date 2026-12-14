@@ -27,6 +27,10 @@ function catalogPath(method: string, segments: string[]) {
     if (segments.length === 3 && method === "GET") return segments.join("/");
     if (segments.length === 4 && method === "PUT" && segments[3] === "safety-stock") return segments.join("/");
   }
+  if (collection === "shipments") {
+    if (segments.length === 1 && (method === "GET" || method === "POST")) return collection;
+    if (segments.length === 2 && method === "GET" && publicCode.test(id)) return segments.join("/");
+  }
   if (collection === "inventory-history" && method === "GET" && segments.length === 1) return collection;
   if (collection === "inventory-reservations" && method === "GET") {
     if (segments.length === 1 || (segments.length === 2 && publicCode.test(id))) return segments.join("/");
@@ -52,14 +56,15 @@ async function forward(request: NextRequest, { params }: Context) {
   }
 
   const headers = new Headers();
-  for (const name of ["Content-Type", "X-CSRF-Token"]) {
+  for (const name of ["Content-Type", "X-CSRF-Token", "Idempotency-Key"]) {
     const value = request.headers.get(name);
     if (value) headers.set(name, value);
   }
 
   try {
     const search = query.size ? "?" + query.toString() : "";
-    const result = await fetchErp("/api/v1/admin/" + path + search, {
+    const isShipment = path === "shipments" || path.startsWith("shipments/");
+    const result = await fetchErp((isShipment ? "/api/v1/" : "/api/v1/admin/") + path + search, {
       method: request.method,
       headers,
       body: request.method === "GET" ? undefined : await request.text(),
