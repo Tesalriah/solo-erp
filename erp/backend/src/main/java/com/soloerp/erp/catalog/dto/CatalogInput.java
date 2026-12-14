@@ -1,9 +1,11 @@
 package com.soloerp.erp.catalog.dto;
 
 import java.math.BigDecimal;
+import java.util.Locale;
 import java.util.Set;
 import java.util.regex.Pattern;
 
+import com.soloerp.erp.location.entity.Location.Type;
 import com.soloerp.erp.web.ApiProblem;
 
 import io.swagger.v3.oas.annotations.media.Schema;
@@ -34,6 +36,22 @@ public final class CatalogInput {
         public static RefEdit from(JsonNode json) {
             fields(json, "name", "active");
             return new RefEdit(optionalText(json, "name", 160), bool(json.get("active"), "active"));
+        }
+    }
+
+    /** 본사·물류센터·매장에 발급할 코드와 이름, 장소 유형을 받는다. */
+    public record LocationCreate(String code, String name, Type type) {
+        public static LocationCreate from(JsonNode json) {
+            fields(json, "code", "name", "type");
+            String value = text(json.get("type"), "type", 32, false);
+            Type type;
+            try {
+                type = Type.valueOf(value);
+            } catch (IllegalArgumentException error) {
+                throw invalid("type");
+            }
+            return new LocationCreate(CatalogInput.code(text(json.get("code"), "code", 64, false), "code"),
+                    text(json.get("name"), "name", 160, false), type);
         }
     }
 
@@ -93,6 +111,11 @@ public final class CatalogInput {
 
         public static Search from(String q, String page, String size) {
             return new Search(q, page == null ? 0 : integer(page, "page"), size == null ? 20 : integer(size, "size"));
+        }
+
+        // 검색어의 LIKE 특수 문자를 이스케이프해 입력한 문자열로 검색한다.
+        public String likePattern() {
+            return "%" + q.toLowerCase(Locale.ROOT).replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%";
         }
 
         public long offset() {
