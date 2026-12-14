@@ -7,7 +7,15 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.security.interfaces.RSAPrivateKey;
+import java.security.interfaces.RSAPublicKey;
 import java.time.Duration;
+import java.time.Instant;
+import java.util.Base64;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -15,6 +23,7 @@ import java.util.UUID;
 import java.util.concurrent.Executors;
 
 import com.soloerp.erp.employee.service.EmployeeAdministration;
+import com.soloerp.erp.integrationauth.security.ServiceJwtTokens;
 
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -28,6 +37,12 @@ import org.springframework.context.annotation.Import;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.security.oauth2.jose.jws.SignatureAlgorithm;
+import org.springframework.security.oauth2.jwt.JwsHeader;
+import org.springframework.security.oauth2.jwt.JwtClaimsSet;
+import org.springframework.security.oauth2.jwt.JwtEncoderParameters;
+import org.springframework.security.oauth2.jwt.JwtException;
+import org.springframework.security.oauth2.jwt.NimbusJwtEncoder;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
@@ -41,6 +56,7 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 @Testcontainers
 @ExtendWith(OutputCaptureExtension.class)
@@ -48,6 +64,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 @Import(ErpApplicationTests.PermissionProbe.class)
 class ErpApplicationTests {
+    private static final String SERVICE_ISSUER = "https://erp.test.invalid";
+    private static final KeyPair SERVICE_KEY = rsaKey();
     private static final String ADMIN_PATH = "/api/v1/admin/employees";
     private static final String ADMIN_LOGIN = "initial-erp-admin";
     private static final String SESSION_COOKIE = "SOLOERP_ERP_SESSION";
@@ -71,12 +89,17 @@ class ErpApplicationTests {
     @Autowired
     EmployeeAdministration employeeAdministration;
 
+    @Autowired
+    ServiceJwtTokens serviceJwtTokens;
+
     // 테스트 데이터는 Flyway로 초기화한 전용 MySQL 컨테이너에만 저장한다.
     @DynamicPropertySource
     static void datasource(DynamicPropertyRegistry registry) {
         registry.add("spring.datasource.url", mysql::getJdbcUrl);
         registry.add("spring.datasource.username", mysql::getUsername);
         registry.add("spring.datasource.password", mysql::getPassword);
+        registry.add("erp.integration.jwt.issuer", () -> SERVICE_ISSUER);
+        registry.add("erp.integration.jwt.private-key", () -> Base64.getEncoder().encodeToString(SERVICE_KEY.getPrivate().getEncoded()));
         registry.add("ERP_BOOTSTRAP_LOGIN_ID", () -> ADMIN_LOGIN);
         registry.add("ERP_BOOTSTRAP_PASSWORD", () -> PASSWORD);
         // 임의 포트의 HTTP 서버에서 세션 쿠키를 주고받도록 Secure 옵션을 끈다.
@@ -724,6 +747,89 @@ class ErpApplicationTests {
     }
 
     private record CatalogAccess(String employeeId, String token) {
+    }
+
+    // 채널 자격증명·scope·장소와 5분 만료를 확인하고 직원 인증 경로와 분리한다.
+    @Test
+    void issuesAndValidatesAnErpServiceToken(@Autowired PasswordEncoder passwords) throws Exception {
+        String secret = UUID.randomUUID().toString();
+        jdbc.sql("INSERT INTO integration_client (client_id, secret_hash) VALUES ('pos-token-test', :hash)")
+                .param("hash", passwords.encode(secret)).update();
+        jdbc.sql("""
+                INSERT INTO integration_client_scope (integration_client_id, scope)
+                SELECT id, 'reservations:write' FROM integration_client WHERE client_id='pos-token-test'
+                """).update();
+        jdbc.sql("""
+                INSERT INTO integration_client_location (integration_client_id, location_id)
+                SELECT c.id, l.id FROM integration_client c CROSS JOIN location l
+                WHERE c.client_id='pos-token-test' AND l.code='HQ'
+                """).update();
+
+        try (var client = HttpClient.newHttpClient()) {
+            var valid = tokenRequest(client, secret, "grant_type=client_credentials&scope=reservations%3Awrite");
+            assertThat(valid.statusCode()).isEqualTo(200);
+            assertThat(valid.headers().firstValue("Cache-Control")).hasValueSatisfying(value -> assertThat(value).contains("no-store"));
+            assertThat(valid.headers().allValues("Set-Cookie")).isEmpty();
+            var result = body(valid);
+            assertThat(result.path("token_type").asString()).isEqualTo("Bearer");
+            assertThat(result.path("expires_in").asInt()).isEqualTo(300);
+            var rawToken = result.path("access_token").asString();
+            var token = serviceJwtTokens.decode(rawToken);
+            assertThat(token.getSubject()).isEqualTo("pos-token-test");
+            assertThat(token.getClaimAsString("scope")).isEqualTo("reservations:write");
+            assertThat(token.getClaimAsStringList("locations")).containsExactly("HQ");
+            assertThat(Duration.between(token.getIssuedAt(), token.getExpiresAt())).isEqualTo(Duration.ofMinutes(5));
+            assertThat(body(tokenRequest(client, secret, "grant_type=client_credentials&scope=inventory%3Aread"))
+                    .path("error").asString()).isEqualTo("invalid_scope");
+            var badClient = tokenRequest(client, "incorrect-credential", "grant_type=client_credentials");
+            assertThat(badClient.statusCode()).isEqualTo(401);
+            assertThat(body(badClient).path("error").asString()).isEqualTo("invalid_client");
+            assertThat(badClient.headers().firstValue("WWW-Authenticate")).hasValueSatisfying(value -> assertThat(value).startsWith("Basic"));
+            var noBasic = tokenRequest(client, null, "grant_type=client_credentials");
+            assertThat(noBasic.statusCode()).isEqualTo(401);
+            assertThat(body(tokenRequest(client, secret, "grant_type=client_credentials&scope=a&scope=b"))
+                    .path("error").asString()).isEqualTo("invalid_request");
+            var staff = client.send(HttpRequest.newBuilder(uri(SESSION_PATH))
+                    .header("Authorization", "Bearer " + rawToken).GET().build(), HttpResponse.BodyHandlers.ofString());
+            assertError(staff, 401, "UNAUTHENTICATED");
+
+            var now = Instant.now();
+            assertThatThrownBy(() -> serviceJwtTokens.decode(signedToken(SERVICE_KEY, SERVICE_ISSUER, "other-api", now.plusSeconds(300))))
+                    .isInstanceOf(JwtException.class);
+            assertThatThrownBy(() -> serviceJwtTokens.decode(signedToken(SERVICE_KEY, SERVICE_ISSUER, "soloerp-erp", now.minusSeconds(2))))
+                    .isInstanceOf(JwtException.class);
+            assertThatThrownBy(() -> serviceJwtTokens.decode(signedToken(SERVICE_KEY, "https://other.test.invalid", "soloerp-erp", now.plusSeconds(300))))
+                    .isInstanceOf(JwtException.class);
+            var foreign = signedToken(rsaKey(), SERVICE_ISSUER, "soloerp-erp", now.plusSeconds(300));
+            assertThatThrownBy(() -> serviceJwtTokens.decode(foreign)).isInstanceOf(JwtException.class);
+        }
+    }
+
+    private HttpResponse<String> tokenRequest(HttpClient client, String secret, String form) throws Exception {
+        var request = HttpRequest.newBuilder(uri("/oauth2/token")).header("Content-Type", "application/x-www-form-urlencoded");
+        if (secret != null) {
+            request.header("Authorization", "Basic " + Base64.getEncoder()
+                    .encodeToString(("pos-token-test:" + secret).getBytes(StandardCharsets.UTF_8)));
+        }
+        return client.send(request.POST(HttpRequest.BodyPublishers.ofString(form)).build(), HttpResponse.BodyHandlers.ofString());
+    }
+
+    private static String signedToken(KeyPair key, String issuer, String audience, Instant expires) {
+        var encoder = NimbusJwtEncoder.withKeyPair((RSAPublicKey) key.getPublic(), (RSAPrivateKey) key.getPrivate()).build();
+        var claims = JwtClaimsSet.builder().issuer(issuer).subject("pos-token-test").audience(List.of(audience))
+                .expiresAt(expires).claim("client_id", "pos-token-test").claim("scope", "reservations:write").build();
+        return encoder.encode(JwtEncoderParameters.from(
+                JwsHeader.with(SignatureAlgorithm.RS256).type("at+jwt").build(), claims)).getTokenValue();
+    }
+
+    private static KeyPair rsaKey() {
+        try {
+            var generator = KeyPairGenerator.getInstance("RSA");
+            generator.initialize(2048);
+            return generator.generateKeyPair();
+        } catch (GeneralSecurityException error) {
+            throw new IllegalStateException("테스트 서명 키를 생성할 수 없습니다.", error);
+        }
     }
 
     private String loginAdmin(Browser browser) throws Exception {

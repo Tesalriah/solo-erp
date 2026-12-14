@@ -29,6 +29,12 @@ server:
         same-site: lax
         secure: ${ERP_SESSION_COOKIE_SECURE:false}
 
+erp:
+  integration:
+    jwt:
+      issuer: ${ERP_INTEGRATION_JWT_ISSUER:}
+      private-key: ${ERP_INTEGRATION_JWT_PRIVATE_KEY:}
+
 management:
   endpoints:
     web:
