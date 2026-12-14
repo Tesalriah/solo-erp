@@ -19,7 +19,7 @@ public class ChannelApiSecurity {
     @Order(2)
     SecurityFilterChain channelEndpoints(HttpSecurity http, ServiceJwtTokens tokens, ApiErrors errors) throws Exception {
         // 채널 전용 경로에만 Bearer 인증을 적용하고 직원 세션을 읽거나 저장하지 않는다.
-        return http.securityMatcher("/api/v1/inventories")
+        return http.securityMatcher("/api/v1/inventories", "/api/v1/inventory-reservations", "/api/v1/inventory-reservations/*")
                 .securityContext(config -> config.securityContextRepository(new NullSecurityContextRepository()))
                 .sessionManagement(config -> config.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
                 .csrf(AbstractHttpConfigurer::disable)
@@ -33,7 +33,10 @@ public class ChannelApiSecurity {
                             errors.commence(request, response, error);
                         }).accessDeniedHandler(errors))
                 .authorizeHttpRequests(auth -> auth
-                        .requestMatchers(HttpMethod.GET, "/api/v1/inventories").authenticated()
+                        .requestMatchers(HttpMethod.GET, "/api/v1/inventories", "/api/v1/inventory-reservations",
+                                "/api/v1/inventory-reservations/*").authenticated()
+                        .requestMatchers(HttpMethod.POST, "/api/v1/inventory-reservations").authenticated()
+                        .requestMatchers(HttpMethod.DELETE, "/api/v1/inventory-reservations/*").authenticated()
                         .anyRequest().denyAll())
                 .build();
     }
