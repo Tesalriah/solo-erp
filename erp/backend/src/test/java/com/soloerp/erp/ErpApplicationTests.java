@@ -841,6 +841,60 @@ class ErpApplicationTests {
         }
     }
 
+    // 직원 세션의 권한과 최신 장소 배정이 목록·상세 양쪽에 적용되는지 확인한다.
+    @Test
+    void readsOnlyAssignedStaffReservations() throws Exception {
+        jdbc.sql("""
+                INSERT INTO location (code,name,type) VALUES
+                    ('STAFF-RSV-A','예약 조회 창고','WAREHOUSE'),('STAFF-RSV-B','다른 예약 창고','WAREHOUSE')
+                """).update();
+        jdbc.sql("""
+                INSERT INTO inventory_reservation
+                    (reservation_code,source_system,reservation_request_id,external_transaction_id,request_hash,location_id,status,created_at)
+                SELECT CONCAT('STAFF-RSV-',r.code),'SHOP',CONCAT('STAFF-RSV-REQ-',r.code),'STAFF-RSV-ORDER',
+                    SHA2(r.code,256),l.id,r.status,UTC_TIMESTAMP(6) + INTERVAL r.sequence SECOND
+                FROM location l JOIN (
+                    SELECT 'ACTIVE' AS code, 'ACTIVE' AS status, 'STAFF-RSV-A' AS location_code, 1 AS sequence
+                    UNION ALL SELECT 'RELEASED','RELEASED','STAFF-RSV-A',2
+                    UNION ALL SELECT 'OTHER','RELEASED','STAFF-RSV-B',3
+                ) r ON r.location_code=l.code
+                """).update();
+
+        try (var admin = new Browser(); var operator = new Browser(); var member = new Browser();
+             var anonymous = new Browser(); var channel = HttpClient.newHttpClient()) {
+            var adminToken = loginAdmin(admin);
+            var employee = created(admin, ADMIN_PATH, adminToken,
+                    Map.of("employeeCode", "STAFF-RSV-OP", "name", "예약 조회 담당", "locationId", "STAFF-RSV-A"));
+            var employeePath = ADMIN_PATH + "/" + employee.path("id").asString();
+            assertThat(write(admin, "POST", employeePath + "/account", adminToken,
+                    Map.of("loginId", "staff-rsv-op", "password", PASSWORD)).statusCode()).isEqualTo(201);
+            var role = jdbc.sql("SELECT id FROM `role` WHERE code='INVENTORY_OPERATOR'").query(Long.class).single();
+            assertThat(write(admin, "PUT", employeePath + "/roles", adminToken,
+                    Map.of("roleIds", List.of(role.toString()))).statusCode()).isEqualTo(200);
+            assertThat(login(operator, csrf(operator), "staff-rsv-op", PASSWORD).statusCode()).isEqualTo(200);
+            assertThat(login(member, csrf(member), "staff", PASSWORD).statusCode()).isEqualTo(200);
+
+            var route = "/api/v1/admin/inventory-reservations";
+            var token = serviceJwtTokens.issue("staff-rsv-channel", List.of("inventory:read", "reservations:read"),
+                    List.of("STAFF-RSV-A"), "SHOP");
+            assertError(channelGet(channel, route, token), 401, "UNAUTHENTICATED");
+            assertError(anonymous.send("GET", route, null, null), 401, "UNAUTHENTICATED");
+            assertError(member.send("GET", route, null, null), 403, "FORBIDDEN");
+            assertError(operator.send("GET", route + "?locationId=STAFF-RSV-B", null, null), 403, "FORBIDDEN");
+            assertError(operator.send("GET", route + "?status=MISSING", null, null), 400, "VALIDATION_FAILED");
+            assertError(operator.send("GET", route + "?size=101", null, null), 400, "VALIDATION_FAILED");
+            var list = readCatalog(operator, route + "?locationId=STAFF-RSV-A&size=1");
+            assertThat(list.path("items").get(0).path("reservationId").asString()).isEqualTo("STAFF-RSV-RELEASED");
+            assertThat(list.path("hasNext").asBoolean()).isTrue();
+            var matching = readCatalog(operator, route + "?status=ACTIVE&externalTransactionId=STAFF-RSV-ORDER");
+            assertThat(matching.path("items").size()).isEqualTo(1);
+            assertThat(matching.path("items").get(0).path("reservationId").asString()).isEqualTo("STAFF-RSV-ACTIVE");
+            assertThat(readCatalog(operator, route + "?externalTransactionId=MISSING").path("items").size()).isZero();
+            assertThat(readCatalog(operator, route + "/STAFF-RSV-ACTIVE").path("status").asString()).isEqualTo("ACTIVE");
+            assertError(operator.send("GET", route + "/STAFF-RSV-OTHER", null, null), 404, "NOT_FOUND");
+        }
+    }
+
     private Map<String, ?> reserve(String request, String order, String sku, int quantity) {
         return Map.of("reservationRequestId", request, "externalTransactionId", order, "locationId", "RSV-WH",
                 "items", List.of(Map.of("skuId", sku, "quantity", quantity)));
