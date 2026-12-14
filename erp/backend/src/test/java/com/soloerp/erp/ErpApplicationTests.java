@@ -372,6 +372,76 @@ class ErpApplicationTests {
         }
     }
 
+    // 보유·예약·가용 수량과 안전재고 경계, 로그인 이후 변경된 장소 접근 범위를 함께 확인한다.
+    @Test
+    void readsOnlyCurrentlyAssignedInventory() throws Exception {
+        try (var admin = new Browser(); var operator = new Browser(); var staff = new Browser(); var anonymous = new Browser()) {
+            var adminToken = loginAdmin(admin);
+            var locationRoute = "/api/v1/admin/locations";
+            created(admin, locationRoute, adminToken, Map.of("code", "INV-LOC-A", "name", "재고 검증 물류센터", "type", "WAREHOUSE"));
+            created(admin, locationRoute, adminToken, Map.of("code", "INV-LOC-B", "name", "재고 검증 매장", "type", "STORE"));
+            var employee = created(admin, ADMIN_PATH, adminToken,
+                    Map.of("employeeCode", "INV-OPERATOR", "name", "재고 담당자", "locationId", "INV-LOC-A"));
+            var employeeId = employee.path("id").asString();
+            var employeePath = ADMIN_PATH + "/" + employeeId;
+            assertThat(write(admin, "POST", employeePath + "/account", adminToken,
+                    Map.of("loginId", "inventory-operator", "password", PASSWORD)).statusCode()).isEqualTo(201);
+            var role = jdbc.sql("SELECT id FROM `role` WHERE code = 'INVENTORY_OPERATOR'").query(Long.class).single();
+            assertThat(write(admin, "PUT", employeePath + "/roles", adminToken,
+                    Map.of("roleIds", List.of(role.toString()))).statusCode()).isEqualTo(200);
+
+            jdbc.sql("INSERT INTO category (code, name) VALUES ('INV-TEST-CAT','재고 검증 분류')").update();
+            jdbc.sql("""
+                    INSERT INTO product (name, category_id)
+                    SELECT '재고 검증 상품', id FROM category WHERE code='INV-TEST-CAT'
+                    """).update();
+            jdbc.sql("""
+                    INSERT INTO product_variant (product_id, sku_code, color, size, purchase_cost, base_price)
+                    SELECT p.id, sku.code, '네이비', 'M', 1000, 2000 FROM product p
+                        CROSS JOIN (SELECT 'INV-SKU-A' AS code UNION ALL SELECT 'INV-SKU-B') sku
+                    WHERE p.name='재고 검증 상품'
+                    """).update();
+            jdbc.sql("""
+                    INSERT INTO inventory (product_variant_id, location_id, on_hand_quantity, reserved_quantity,
+                                           defective_quantity, safety_stock_quantity, reservation_on_hold)
+                    SELECT v.id, l.id, 12, 4, 3, CASE WHEN v.sku_code='INV-SKU-A' THEN 9 ELSE 8 END,
+                           v.sku_code='INV-SKU-A'
+                    FROM product_variant v CROSS JOIN location l
+                    WHERE v.sku_code IN ('INV-SKU-A','INV-SKU-B') AND l.code IN ('INV-LOC-A','INV-LOC-B')
+                    """).update();
+
+            var route = "/api/v1/admin/inventories";
+            assertError(anonymous.send("GET", route, null, null), 401, "UNAUTHENTICATED");
+            assertThat(login(staff, csrf(staff), "staff", PASSWORD).statusCode()).isEqualTo(200);
+            assertError(staff.send("GET", route, null, null), 403, "FORBIDDEN");
+            assertThat(login(operator, csrf(operator), "inventory-operator", PASSWORD).statusCode()).isEqualTo(200);
+            var stock = readCatalog(operator, route + "/INV-LOC-A/INV-SKU-A");
+            assertThat(stock.path("onHandQuantity").asInt()).isEqualTo(12);
+            assertThat(stock.path("reservedQuantity").asInt()).isEqualTo(4);
+            assertThat(stock.path("availableQuantity").asInt()).isEqualTo(8);
+            assertThat(stock.path("defectiveQuantity").asInt()).isEqualTo(3);
+            assertThat(stock.path("safetyStockQuantity").asInt()).isEqualTo(9);
+            assertThat(stock.path("reservationOnHold").asBoolean()).isTrue();
+            var below = readCatalog(operator, route + "?locationId=INV-LOC-A&lowStockOnly=true").path("items");
+            assertThat(below.size()).isEqualTo(1);
+            assertThat(below.get(0).path("skuId").asString()).isEqualTo("INV-SKU-A");
+            assertThat(readCatalog(operator, route + "?skuId=INV-SKU-B").path("items").size()).isEqualTo(1);
+            assertThat(readCatalog(operator, route + "?size=1").path("hasNext").asBoolean()).isTrue();
+            assertThat(readCatalog(operator, route + "?size=1&page=1").path("items").get(0).path("skuId").asString())
+                    .isEqualTo("INV-SKU-B");
+            assertError(operator.send("GET", route + "?lowStockOnly=yes", null, null), 400, "VALIDATION_FAILED");
+            assertError(operator.send("GET", route + "/INV-LOC-A/NO-STOCK", null, null), 404, "NOT_FOUND");
+            assertError(operator.send("GET", route + "?locationId=INV-LOC-B", null, null), 403, "FORBIDDEN");
+
+            jdbc.sql("""
+                    UPDATE employee SET location_id=(SELECT id FROM location WHERE code='INV-LOC-B') WHERE id=:id
+                    """).param("id", Long.parseLong(employeeId)).update();
+            assertError(operator.send("GET", route + "/INV-LOC-A/INV-SKU-A", null, null), 403, "FORBIDDEN");
+            assertThat(readCatalog(operator, route + "/INV-LOC-B/INV-SKU-A").path("locationId").asString())
+                    .isEqualTo("INV-LOC-B");
+        }
+    }
+
     // 장소 공개 코드, 기존 본사 데이터, 조회·부분 수정과 본사 관리자 권한을 검증한다.
     @Test
     void managesLocationsByPublicCode() throws Exception {
