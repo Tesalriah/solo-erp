@@ -1291,11 +1291,114 @@ class ErpApplicationTests {
             assertThat(jdbc.sql("SELECT COUNT(*) FROM audit_log WHERE operation='PURCHASE_CREATE' AND target_identifier=:code")
                     .param("code", code).query(Long.class).single()).isEqualTo(1L);
 
+            // 초안 편집 후 승인 권한을 가진 본인과 별도 승인자를 구분한다.
+            var edited = write(buyer, "PATCH", route + "/" + code, buyerToken, Map.of("items",
+                    List.of(Map.of("skuId", "PUR-SKU-A", "quantity", 10, "unitCost", "120"))));
+            assertThat(edited.statusCode()).isEqualTo(200);
+            assertThat(body(edited).path("items").get(0).path("remainingQuantity").asInt()).isEqualTo(10);
+            var approvalRole = jdbc.sql("SELECT id FROM `role` WHERE code='PURCHASE_APPROVER'").query(Long.class).single();
+            assertThat(write(admin, "PUT", employeePath + "/roles", adminToken,
+                    Map.of("roleIds", List.of(role.toString(), approvalRole.toString()))).statusCode()).isEqualTo(200);
+            assertThat(login(buyer, csrf(buyer), "purchase-buyer", PASSWORD).statusCode()).isEqualTo(200);
+            String workflowToken = csrf(buyer);
+            String approvalPath = route + "/" + code + "/actions";
+
+            try (var approver = new Browser()) {
+                var approvalEmployee = created(admin, ADMIN_PATH, adminToken,
+                        Map.of("employeeCode", "PUR-APPROVER", "name", "발주 승인 담당자"));
+                String approvalId = approvalEmployee.path("id").asString();
+                var approvalEmployeePath = ADMIN_PATH + "/" + approvalId;
+                assertThat(write(admin, "POST", approvalEmployeePath + "/account", adminToken,
+                        Map.of("loginId", "purchase-approver", "password", PASSWORD)).statusCode()).isEqualTo(201);
+                assertThat(write(admin, "PUT", approvalEmployeePath + "/roles", adminToken,
+                        Map.of("roleIds", List.of(approvalRole.toString()))).statusCode()).isEqualTo(200);
+                assertThat(login(approver, csrf(approver), "purchase-approver", PASSWORD).statusCode()).isEqualTo(200);
+                String approverToken = csrf(approver);
+                assertError(purchaseAction(approver, approvalPath, approverToken, "users-submit", "SUBMIT", null),
+                        403, "FORBIDDEN");
+                assertError(purchaseAction(buyer, approvalPath, workflowToken, "draft-confirm", "CONFIRM", null),
+                        409, "STATE_CONFLICT");
+                var submitted = purchaseAction(buyer, approvalPath, workflowToken, "submit", "SUBMIT", null);
+                assertThat(body(submitted).path("status").asString()).isEqualTo("SUBMITTED");
+                assertError(write(buyer, "PATCH", route + "/" + code, workflowToken, Map.of()), 409, "STATE_CONFLICT");
+                assertError(purchaseAction(buyer, approvalPath, workflowToken, "self-approve", "APPROVE", null),
+                        403, "FORBIDDEN");
+                assertError(purchaseAction(member, approvalPath, csrf(member), "member-approve", "APPROVE", null),
+                        403, "FORBIDDEN");
+
+                // 두 승인 요청은 경쟁하지만 승인 상태와 감사 기록은 한 번만 반영한다.
+                var approvalsOne = calls.submit(() -> purchaseAction(approver, approvalPath, approverToken,
+                        "approve-1", "APPROVE", "구매 자료 확인"));
+                var approvalsTwo = calls.submit(() -> purchaseAction(approver, approvalPath, approverToken,
+                        "approve-2", "APPROVE", "구매 자료 확인"));
+                var one = approvalsOne.get();
+                var two = approvalsTwo.get();
+                assertThat(List.of(one.statusCode(), two.statusCode())).containsExactlyInAnyOrder(200, 409);
+                var approved = body(one.statusCode() == 200 ? one : two);
+                assertThat(approved.path("approvedBy").asString()).isEqualTo(approvalId);
+                String winningKey = one.statusCode() == 200 ? "approve-1" : "approve-2";
+                assertThat(body(purchaseAction(approver, approvalPath, approverToken, winningKey, "APPROVE", "구매 자료 확인"))
+                        .path("status").asString()).isEqualTo("APPROVED");
+                assertThat(body(purchaseAction(buyer, approvalPath, workflowToken, "confirm", "CONFIRM", null))
+                        .path("status").asString()).isEqualTo("CONFIRMED");
+
+                // 이미 입고된 네 개와 실제 입고 행을 보존하고 잔량 여섯 개만 취소한다.
+                jdbc.sql("UPDATE purchase_order SET status='PARTIALLY_RECEIVED' WHERE order_number=:code")
+                        .param("code", code).update();
+                jdbc.sql("""
+                        UPDATE purchase_order_item i JOIN purchase_order o ON o.id=i.purchase_order_id
+                        SET i.received_quantity=4 WHERE o.order_number=:code
+                        """).param("code", code).update();
+                jdbc.sql("""
+                        INSERT INTO inbound (receipt_number,purchase_order_id,location_id,status,confirmed_at)
+                        SELECT 'PUR-PARTIAL-RECEIPT',o.id,l.id,'CONFIRMED',UTC_TIMESTAMP(6)
+                        FROM purchase_order o CROSS JOIN location l WHERE o.order_number=:code AND l.code='HQ'
+                        """).param("code", code).update();
+                jdbc.sql("""
+                        INSERT INTO inbound_item (inbound_id,purchase_order_item_id,quantity)
+                        SELECT b.id,i.id,4 FROM inbound b JOIN purchase_order_item i ON i.purchase_order_id=b.purchase_order_id
+                        WHERE b.receipt_number='PUR-PARTIAL-RECEIPT'
+                        """).update();
+                var cancelled = body(purchaseAction(buyer, approvalPath, workflowToken, "cancel-remaining",
+                        "CANCEL_REMAINDER", "잔량 미납"));
+                var line = cancelled.path("items").get(0);
+                assertThat(cancelled.path("status").asString()).isEqualTo("REMAINDER_CANCELLED");
+                assertThat(line.path("receivedQuantity").asInt()).isEqualTo(4);
+                assertThat(line.path("cancelledQuantity").asInt()).isEqualTo(6);
+                assertThat(line.path("remainingQuantity").asInt()).isZero();
+                assertThat(jdbc.sql("""
+                        SELECT i.quantity FROM inbound_item i JOIN inbound b ON b.id=i.inbound_id
+                        WHERE b.receipt_number='PUR-PARTIAL-RECEIPT'
+                        """).query(Integer.class).single()).isEqualTo(4);
+
+                var rejectedInput = Map.of("purchaseRequestId", "PUR-REQ-REJECT", "supplierId", Long.toString(supplier), "items", items);
+                var rejectDraft = buyer.send("POST", route, workflowToken, json.writeValueAsString(rejectedInput), "create-reject");
+                assertThat(rejectDraft.statusCode()).isEqualTo(201);
+                String rejectedCode = body(rejectDraft).path("purchaseOrderId").asString();
+                String rejectedPath = route + "/" + rejectedCode + "/actions";
+                assertThat(purchaseAction(buyer, rejectedPath, workflowToken, "submit-reject", "SUBMIT", null).statusCode()).isEqualTo(200);
+                assertThat(body(purchaseAction(approver, rejectedPath, approverToken, "reject", "REJECT", "수량 검토 필요"))
+                        .path("status").asString()).isEqualTo("REJECTED");
+                assertError(purchaseAction(buyer, rejectedPath, workflowToken, "rejected-confirm", "CONFIRM", null),
+                        409, "STATE_CONFLICT");
+                assertThat(jdbc.sql("""
+                        SELECT reason FROM audit_log WHERE operation='PURCHASE_REJECT' AND target_identifier=:code
+                        """).param("code", rejectedCode).query(String.class).single()).isEqualTo("수량 검토 필요");
+            }
+
+
             jdbc.sql("DELETE FROM employee_role WHERE employee_id=:employee")
                     .param("employee", Long.parseLong(buyerId)).update();
             assertError(buyer.send("GET", route + "/" + code, null, null), 403, "FORBIDDEN");
         }
     }
+
+    private HttpResponse<String> purchaseAction(Browser browser, String route, String csrf, String key,
+                                                String action, String reason) throws Exception {
+        var input = reason == null ? Map.of("action", action) : Map.of("action", action, "reason", reason);
+        return browser.send("POST", route, csrf, json.writeValueAsString(input), key);
+    }
+
 
     private Map<String, ?> reserve(String request, String order, String sku, int quantity) {
         return Map.of("reservationRequestId", request, "externalTransactionId", order, "locationId", "RSV-WH",

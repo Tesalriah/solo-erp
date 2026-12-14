@@ -22,11 +22,21 @@ public record PurchaseCreate(String purchaseRequestId, String supplierId, List<I
     private static final Pattern WON = Pattern.compile("0|[1-9][0-9]{0,14}");
 
     public record Item(String skuId, int quantity, String unitCost) {
+        public static final Comparator<Item> ORDER = Comparator.comparing(Item::skuId)
+                .thenComparingInt(Item::quantity).thenComparing(Item::unitCost);
     }
 
     public static PurchaseCreate from(JsonNode json) {
         requireFields(json, FIELDS);
-        var items = json.get("items");
+        String request = CatalogInput.code(text(json, "purchaseRequestId"), "purchaseRequestId");
+        return new PurchaseCreate(request, supplier(json), parseItems(json.get("items")));
+    }
+
+    static String supplier(JsonNode json) {
+        return Long.toString(CatalogInput.id(text(json, "supplierId"), "supplierId"));
+    }
+
+    static List<Item> parseItems(JsonNode items) {
         if (!items.isArray() || items.isEmpty() || items.size() > 100) {
             throw invalid("발주 품목은 1개 이상 100개 이하로 입력해 주세요.");
         }
@@ -46,10 +56,8 @@ public record PurchaseCreate(String purchaseRequestId, String supplierId, List<I
         }
 
         // 같은 발주 품목을 다른 순서로 전달해도 동일 요청으로 비교한다.
-        parsed.sort(Comparator.comparing(Item::skuId).thenComparingInt(Item::quantity).thenComparing(Item::unitCost));
-        String request = CatalogInput.code(text(json, "purchaseRequestId"), "purchaseRequestId");
-        String supplier = Long.toString(CatalogInput.id(text(json, "supplierId"), "supplierId"));
-        return new PurchaseCreate(request, supplier, List.copyOf(parsed));
+        parsed.sort(Item.ORDER);
+        return List.copyOf(parsed);
     }
 
     private static String text(JsonNode json, String field) {

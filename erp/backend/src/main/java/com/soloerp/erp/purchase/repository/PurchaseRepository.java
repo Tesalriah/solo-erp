@@ -78,6 +78,44 @@ public class PurchaseRepository {
         return jdbc.sql(PURCHASE + " WHERE order_number=:code").param("code", code).query(PurchaseRepository::draft).optional();
     }
 
+    // 초안 편집과 모든 상태 전이는 같은 발주 헤더 행의 잠금으로 순서를 맞춘다.
+    public Optional<Draft> lockByCode(String code) {
+        return jdbc.sql(PURCHASE + " WHERE order_number=:code FOR UPDATE")
+                .param("code", code).query(PurchaseRepository::draft).optional();
+    }
+
+    public void changeSupplier(long id, long supplierId) {
+        jdbc.sql("UPDATE purchase_order SET supplier_id=:supplier WHERE id=:id")
+                .param("id", id).param("supplier", supplierId).update();
+    }
+
+    public void clearDraftLines(long id) {
+        jdbc.sql("DELETE FROM purchase_order_item WHERE purchase_order_id=:purchase").param("purchase", id).update();
+    }
+
+    public void changeStatus(long id, String status) {
+        jdbc.sql("UPDATE purchase_order SET status=:status WHERE id=:id")
+                .param("id", id).param("status", status).update();
+    }
+
+    public void decide(long id, boolean approved, long employee, String reason) {
+        jdbc.sql("""
+                UPDATE purchase_order
+                SET status=:status,approved_by_employee_id=:employee,
+                    approved_at=CASE WHEN :approved THEN UTC_TIMESTAMP(6) ELSE NULL END,decision_reason=:reason
+                WHERE id=:id
+                """).param("id", id).param("status", approved ? "APPROVED" : "REJECTED")
+                .param("employee", approved ? employee : null).param("approved", approved).param("reason", reason).update();
+    }
+
+    // 입고 누계와 입고 행은 유지하고 현재 미입고 수량만 취소한다.
+    public int cancelRemaining(long id) {
+        return jdbc.sql("""
+                UPDATE purchase_order_item SET cancelled_quantity=ordered_quantity-received_quantity
+                WHERE purchase_order_id=:purchase AND ordered_quantity>received_quantity+cancelled_quantity
+                """).param("purchase", id).update();
+    }
+
     public List<Draft> list(Long supplier, String status, Search page) {
         var filter = " WHERE 1=1" + (supplier == null ? "" : " AND supplier_id=:supplier")
                 + (status == null ? "" : " AND status=:status");
