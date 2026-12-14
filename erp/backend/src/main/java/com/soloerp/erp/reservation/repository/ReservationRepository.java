@@ -31,9 +31,6 @@ public class ReservationRepository {
     public record Location(long id, String type) {
     }
 
-    public record Memo(String hash, String result) {
-    }
-
     public record Row(long id, String code, String source, String requestId, String externalId, String hash,
                       long locationId, String locationCode, String status, Instant createdAt, Instant expiresAt) {
     }
@@ -47,36 +44,6 @@ public class ReservationRepository {
     public Optional<Location> activeLocation(String code) {
         return jdbc.sql("SELECT id, type FROM location WHERE code=:code AND active=true")
                 .param("code", code).query((r, n) -> new Location(r.getLong("id"), r.getString("type"))).optional();
-    }
-
-    // 동일 멱등 키는 DB 유일 키와 잠금으로 한 트랜잭션씩 처리한다.
-    public Memo lockMemo(String source, String operation, String key, String hash) {
-        jdbc.sql("""
-                INSERT INTO idempotency_record (source_system, operation, idempotency_key, request_hash, status, created_at)
-                VALUES (:source, :operation, :key, :hash, 'PROCESSING', UTC_TIMESTAMP(6))
-                ON DUPLICATE KEY UPDATE id=id
-                """).param("source", source).param("operation", operation).param("key", key).param("hash", hash).update();
-        return jdbc.sql("""
-                SELECT request_hash, result_body FROM idempotency_record
-                WHERE source_system=:source AND operation=:operation AND idempotency_key=:key FOR UPDATE
-                """).param("source", source).param("operation", operation).param("key", key)
-                .query((r, n) -> new Memo(r.getString("request_hash"), r.getString("result_body"))).single();
-    }
-
-    public void complete(String source, String operation, String key, int status, String result) {
-        jdbc.sql("""
-                UPDATE idempotency_record SET status='COMPLETED', result_code=:status,
-                    result_body=:result, completed_at=UTC_TIMESTAMP(6)
-                WHERE source_system=:source AND operation=:operation AND idempotency_key=:key
-                """).param("status", status).param("result", result).param("source", source)
-                .param("operation", operation).param("key", key).update();
-    }
-
-    public void purgeMemos() {
-        jdbc.sql("""
-                DELETE FROM idempotency_record WHERE operation IN ('RESERVATION_CREATE','RESERVATION_RELEASE','SALE_CONFIRM','SHIPMENT_CONFIRM')
-                AND completed_at < UTC_TIMESTAMP(6) - INTERVAL 7 DAY ORDER BY completed_at LIMIT 300
-                """).update();
     }
 
     public void tryAdd(String code, String source, String requestId, String externalId, String hash, long locationId,

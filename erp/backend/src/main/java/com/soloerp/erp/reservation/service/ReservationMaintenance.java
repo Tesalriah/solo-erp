@@ -1,5 +1,6 @@
 package com.soloerp.erp.reservation.service;
 
+import com.soloerp.erp.idempotency.repository.OperationMemos;
 import com.soloerp.erp.reservation.repository.ReservationRepository;
 import com.soloerp.erp.web.ApiProblem;
 
@@ -14,11 +15,13 @@ import org.springframework.stereotype.Component;
 public class ReservationMaintenance {
     private static final Logger log = LoggerFactory.getLogger(ReservationMaintenance.class);
 
+    private final OperationMemos memos;
     private final ReservationRepository repository;
     private final ChannelReservations reservations;
 
-    ReservationMaintenance(ReservationRepository repository, ChannelReservations reservations) {
+    ReservationMaintenance(ReservationRepository repository, ChannelReservations reservations, OperationMemos memos) {
         this.repository = repository;
+        this.memos = memos;
         this.reservations = reservations;
     }
 
@@ -36,6 +39,6 @@ public class ReservationMaintenance {
 
     @Scheduled(fixedDelayString = "${erp.reservation.memo-cleanup-delay-ms:3600000}")
     public void purgeCompletedMemos() {
-        repository.purgeMemos();
+        memos.purgeMemos();
     }
 }
