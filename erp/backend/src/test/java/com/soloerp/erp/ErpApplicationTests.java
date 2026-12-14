@@ -749,6 +749,71 @@ class ErpApplicationTests {
     private record CatalogAccess(String employeeId, String token) {
     }
 
+    // 채널 조회에서 JWT scope·장소, 판매 상태와 예약 보류의 공개 범위를 검증한다.
+    @Test
+    void exposesOnlyAuthorizedChannelAvailability() throws Exception {
+        jdbc.sql("""
+                INSERT INTO location (code,name,type) VALUES ('CH-WH','채널 물류센터','WAREHOUSE'), ('CH-STORE','채널 매장','STORE')
+                """).update();
+        jdbc.sql("INSERT INTO category (code,name) VALUES ('CH-CAT','채널 검증 분류')").update();
+        jdbc.sql("""
+                INSERT INTO product (name,category_id,active)
+                SELECT names.name,c.id,names.active
+                FROM category c CROSS JOIN (SELECT '채널 검증 상품' AS name,1 AS active
+                    UNION ALL SELECT '채널 분리 상품',0) names WHERE c.code='CH-CAT'
+                """).update();
+        jdbc.sql("""
+                INSERT INTO product_variant (product_id,sku_code,color,size,purchase_cost,base_price,active)
+                SELECT p.id, variants.code,'블랙','M',1000,2000,variants.active
+                FROM product p CROSS JOIN (
+                    SELECT 'CH-SKU-A' AS code,1 AS active,'채널 검증 상품' AS name
+                    UNION ALL SELECT 'CH-SKU-B',1,'채널 검증 상품'
+                    UNION ALL SELECT 'CH-SKU-C',0,'채널 검증 상품'
+                    UNION ALL SELECT 'CH-SKU-D',1,'채널 분리 상품'
+                ) variants WHERE p.name=variants.name
+                """).update();
+        jdbc.sql("""
+                INSERT INTO inventory (product_variant_id,location_id,on_hand_quantity,reserved_quantity,
+                                       defective_quantity,safety_stock_quantity,reservation_on_hold)
+                SELECT v.id,l.id,10,4,2,20,(v.sku_code='CH-SKU-A')
+                FROM product_variant v CROSS JOIN location l
+                WHERE v.sku_code IN ('CH-SKU-A','CH-SKU-B','CH-SKU-C','CH-SKU-D')
+                      AND l.code IN ('CH-WH','CH-STORE')
+                """).update();
+
+        try (var client = HttpClient.newHttpClient(); var staff = new Browser()) {
+            String route = "/api/v1/inventories";
+            String token = serviceJwtTokens.issue("pos-test", List.of("inventory:read"), List.of("CH-WH"));
+            String otherScope = serviceJwtTokens.issue("pos-test", List.of("reservations:read"), List.of("CH-WH"));
+            var result = channelGet(client, route + "?locationId=CH-WH", token);
+            assertThat(result.statusCode()).isEqualTo(200);
+            var items = body(result).path("items");
+            assertThat(items.size()).isEqualTo(2);
+            var held = items.get(0);
+            assertThat(held.path("skuId").asString()).isEqualTo("CH-SKU-A");
+            assertThat(held.path("availableQuantity").asInt()).isEqualTo(6);
+            assertThat(held.path("reservationAvailable").asBoolean()).isFalse();
+            assertThat(held.has("defectiveQuantity")).isFalse();
+            assertThat(held.has("safetyStockQuantity")).isFalse();
+            assertThat(items.get(1).path("reservationAvailable").asBoolean()).isTrue();
+            assertThat(body(channelGet(client, route + "?locationId=CH-WH&size=1", token)).path("hasNext").asBoolean())
+                    .isTrue();
+            assertThat(body(channelGet(client, route + "?locationId=CH-WH&skuId=CH-SKU-B", token)).path("items").size())
+                    .isEqualTo(1);
+            assertError(channelGet(client, route, token), 400, "VALIDATION_FAILED");
+            assertError(channelGet(client, route + "?locationId=CH-STORE", token), 403, "FORBIDDEN");
+            assertError(channelGet(client, route + "?locationId=CH-WH", otherScope), 403, "FORBIDDEN");
+            assertError(channelGet(client, route + "?locationId=CH-WH", "bad-token"), 401, "UNAUTHENTICATED");
+            loginAdmin(staff);
+            assertError(staff.send("GET", route + "?locationId=CH-WH", null, null), 401, "UNAUTHENTICATED");
+        }
+    }
+
+    private HttpResponse<String> channelGet(HttpClient client, String path, String token) throws Exception {
+        return client.send(HttpRequest.newBuilder(uri(path)).header("Authorization", "Bearer " + token).GET().build(),
+                HttpResponse.BodyHandlers.ofString());
+    }
+
     // 채널 자격증명·scope·장소와 5분 만료를 확인하고 직원 인증 경로와 분리한다.
     @Test
     void issuesAndValidatesAnErpServiceToken(@Autowired PasswordEncoder passwords) throws Exception {
