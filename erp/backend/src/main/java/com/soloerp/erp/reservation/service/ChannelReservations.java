@@ -7,6 +7,7 @@ import java.util.Locale;
 import java.util.UUID;
 import java.util.stream.Collectors;
 
+import com.soloerp.erp.idempotency.repository.OperationMemos;
 import com.soloerp.erp.catalog.dto.CatalogInput;
 import com.soloerp.erp.catalog.dto.CatalogInput.Search;
 import com.soloerp.erp.catalog.dto.CatalogResponse.Page;
@@ -29,13 +30,15 @@ import tools.jackson.databind.ObjectMapper;
 public class ChannelReservations {
     private static final String CREATE = "RESERVATION_CREATE";
     private static final String RELEASE = "RESERVATION_RELEASE";
+    private final OperationMemos memos;
     private final ReservationRepository repo;
     private final ObjectMapper json;
     private final ReservationViews views;
     private final InventoryWrites writes;
 
-    ChannelReservations(ReservationRepository repo, ObjectMapper json, InventoryWrites writes, ReservationViews views) {
+    ChannelReservations(ReservationRepository repo, ObjectMapper json, InventoryWrites writes, ReservationViews views, OperationMemos memos) {
         this.repo = repo;
+        this.memos = memos;
         this.json = json;
         this.views = views;
         this.writes = writes;
@@ -50,7 +53,7 @@ public class ChannelReservations {
 
     private ReservationResponse create(String source, String key, ReservationRequest input) {
         String hash = writes.hash(input);
-        var memo = repo.lockMemo(source, CREATE, key, hash);
+        var memo = memos.lockMemo(source, CREATE, key, hash);
         InventoryWrites.verifyHash(hash, memo.hash());
         if (memo.result() != null) {
             return json.readValue(memo.result(), ReservationResponse.class);
@@ -88,7 +91,7 @@ public class ChannelReservations {
 
     private ReservationResponse completeCreate(String source, String key, Row row) {
         var result = views.detail(row);
-        repo.complete(source, CREATE, key, 201, json.writeValueAsString(result));
+        memos.complete(source, CREATE, key, 201, json.writeValueAsString(result));
         return result;
     }
 
@@ -137,7 +140,7 @@ public class ChannelReservations {
             var row = repo.byCode(source, reservationId, true).orElseThrow(ChannelReservations::missing);
             ChannelAccess.requireLocation(jwt, row.locationCode());
             String hash = writes.hash(row.code());
-            var memo = repo.lockMemo(source, RELEASE, key, hash);
+            var memo = memos.lockMemo(source, RELEASE, key, hash);
             InventoryWrites.verifyHash(hash, memo.hash());
             if (memo.result() == null) {
                 switch (row.status()) {
@@ -146,7 +149,7 @@ public class ChannelReservations {
                     case "RELEASED", "EXPIRED" -> { /* 종료 상태는 수량을 다시 변경하지 않는다. */ }
                     default -> throw new ApiProblem(HttpStatus.CONFLICT, "STATE_CONFLICT", "이미 출고된 예약입니다.");
                 }
-                repo.complete(source, RELEASE, key, 204, "{}");
+                memos.complete(source, RELEASE, key, 204, "{}");
             }
             return null;
         });

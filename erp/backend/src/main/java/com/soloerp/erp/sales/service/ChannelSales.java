@@ -7,6 +7,7 @@ import java.util.Locale;
 import java.util.UUID;
 import java.util.stream.Collectors;
 
+import com.soloerp.erp.idempotency.repository.OperationMemos;
 import com.soloerp.erp.catalog.dto.CatalogInput;
 import com.soloerp.erp.catalog.dto.CatalogInput.Search;
 import com.soloerp.erp.catalog.dto.CatalogResponse.Page;
@@ -34,12 +35,14 @@ public class ChannelSales {
     private static final String CONFIRM = "SALE_CONFIRM";
 
     private final SaleRepository sales;
+    private final OperationMemos memos;
     private final ReservationRepository reservations;
     private final InventoryWrites writes;
     private final ObjectMapper json;
 
-    ChannelSales(SaleRepository sales, ReservationRepository reservations, InventoryWrites writes, ObjectMapper json) {
+    ChannelSales(SaleRepository sales, ReservationRepository reservations, InventoryWrites writes, ObjectMapper json, OperationMemos memos) {
         this.sales = sales;
+        this.memos = memos;
         this.reservations = reservations;
         this.writes = writes;
         this.json = json;
@@ -55,7 +58,7 @@ public class ChannelSales {
 
     private IntegratedSale confirm(String source, String key, SaleConfirm input) {
         String hash = writes.hash(input);
-        var memo = reservations.lockMemo(source, CONFIRM, key, hash);
+        var memo = memos.lockMemo(source, CONFIRM, key, hash);
         InventoryWrites.verifyHash(hash, memo.hash());
         if (memo.result() != null) {
             return json.readValue(memo.result(), IntegratedSale.class);
@@ -121,7 +124,7 @@ public class ChannelSales {
 
     private IntegratedSale complete(String source, String key, Row sale) {
         var result = sales.response(sale);
-        reservations.complete(source, CONFIRM, key, 201, json.writeValueAsString(result));
+        memos.complete(source, CONFIRM, key, 201, json.writeValueAsString(result));
         return result;
     }
 

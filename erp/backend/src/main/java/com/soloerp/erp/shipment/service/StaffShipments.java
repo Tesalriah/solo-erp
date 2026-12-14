@@ -6,6 +6,7 @@ import java.util.List;
 import java.util.UUID;
 import java.util.stream.Collectors;
 
+import com.soloerp.erp.idempotency.repository.OperationMemos;
 import com.soloerp.erp.audit.repository.AuditLog;
 import com.soloerp.erp.catalog.dto.CatalogInput;
 import com.soloerp.erp.catalog.dto.CatalogInput.Search;
@@ -35,6 +36,7 @@ public class StaffShipments {
 
     private final StaffLocationAccess locations;
     private final ShipmentRepository shipments;
+    private final OperationMemos memos;
     private final ReservationRepository reservations;
     private final SaleRepository sales;
     private final InventoryWrites writes;
@@ -42,11 +44,12 @@ public class StaffShipments {
     private final ObjectMapper json;
 
     StaffShipments(StaffLocationAccess locations, ShipmentRepository shipments, ReservationRepository reservations,
-                   SaleRepository sales, InventoryWrites writes, AuditLog audit, ObjectMapper json) {
+                   SaleRepository sales, InventoryWrites writes, AuditLog audit, ObjectMapper json, OperationMemos memos) {
         this.locations = locations;
         this.shipments = shipments;
         this.reservations = reservations;
         this.sales = sales;
+        this.memos = memos;
         this.writes = writes;
         this.audit = audit;
         this.json = json;
@@ -67,7 +70,7 @@ public class StaffShipments {
 
         String source = "ERP_STAFF_" + employeeId;
         String hash = writes.hash(reservation.code());
-        var memo = reservations.lockMemo(source, CONFIRM, key, hash);
+        var memo = memos.lockMemo(source, CONFIRM, key, hash);
         InventoryWrites.verifyHash(hash, memo.hash());
         if (memo.result() != null) {
             return json.readValue(memo.result(), Shipment.class);
@@ -107,7 +110,7 @@ public class StaffShipments {
 
     private Shipment complete(String source, String key, Row row) {
         var shipment = details(row);
-        reservations.complete(source, CONFIRM, key, 201, json.writeValueAsString(shipment));
+        memos.complete(source, CONFIRM, key, 201, json.writeValueAsString(shipment));
         return shipment;
     }
 

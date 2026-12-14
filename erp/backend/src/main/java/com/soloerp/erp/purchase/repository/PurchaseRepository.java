@@ -1,0 +1,124 @@
+package com.soloerp.erp.purchase.repository;
+
+import java.math.BigDecimal;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
+import java.util.List;
+import java.util.Optional;
+
+import com.soloerp.erp.catalog.dto.CatalogInput.Search;
+import com.soloerp.erp.purchase.dto.PurchaseCreate;
+import com.soloerp.erp.purchase.dto.PurchaseOrder;
+import com.soloerp.erp.purchase.dto.PurchaseOrder.Item;
+
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.stereotype.Repository;
+
+@Repository
+public class PurchaseRepository {
+    private static final String PURCHASE = """
+            SELECT id,order_number,supplier_id,status,requested_by_employee_id,approved_by_employee_id,
+                   requested_at,request_hash
+            FROM purchase_order
+            """;
+    private final JdbcClient jdbc;
+
+    PurchaseRepository(JdbcClient jdbc) {
+        this.jdbc = jdbc;
+    }
+
+    public record Draft(long id, String code, long supplierId, String status, long requestedBy,
+                        Long approvedBy, Instant createdAt, String hash) {
+        public PurchaseOrder response(List<Item> items) {
+            return new PurchaseOrder(code, Long.toString(supplierId), status, Long.toString(requestedBy),
+                    approvedBy == null ? null : approvedBy.toString(), createdAt, items);
+        }
+    }
+
+    public record Variant(long id, String sku) {
+    }
+
+    public record Line(long purchaseId, Item item) {
+    }
+
+    // 초안이 커밋될 때까지 검증한 활성 거래처와 SKU가 비활성화되지 않게 한다.
+    public boolean activeSupplier(long supplierId) {
+        return jdbc.sql("SELECT id FROM supplier WHERE id=:id AND active=true FOR SHARE")
+                .param("id", supplierId).query(Long.class).optional().isPresent();
+    }
+
+    public List<Variant> activeVariants(List<String> codes) {
+        return jdbc.sql("""
+                SELECT v.id,v.sku_code FROM product_variant v JOIN product p ON p.id=v.product_id
+                WHERE v.sku_code IN (:codes) AND v.active=true AND p.active=true
+                ORDER BY v.id FOR SHARE
+                """).param("codes", codes).query((row, index) -> new Variant(row.getLong("id"), row.getString("sku_code"))).list();
+    }
+
+    // 직원과 발주 요청 ID의 유일 키에서 서로 다른 멱등 키로 들어온 재송신도 조정한다.
+    public void tryCreate(String code, String request, String hash, long supplierId, long employee) {
+        jdbc.sql("""
+                INSERT INTO purchase_order (order_number,purchase_request_id,request_hash,supplier_id,status,requested_at,
+                                            requested_by_employee_id)
+                VALUES (:code,:request,:hash,:supplier,'DRAFT',UTC_TIMESTAMP(6),:employee)
+                ON DUPLICATE KEY UPDATE id=id
+                """).param("code", code).param("request", request).param("hash", hash)
+                .param("supplier", supplierId).param("employee", employee).update();
+    }
+
+    public Optional<Draft> byRequest(long employee, String request) {
+        return jdbc.sql(PURCHASE + " WHERE requested_by_employee_id=:employee AND purchase_request_id=:request")
+                .param("employee", employee).param("request", request).query(PurchaseRepository::draft).optional();
+    }
+
+    public Optional<Draft> byCode(String code) {
+        return jdbc.sql(PURCHASE + " WHERE order_number=:code").param("code", code).query(PurchaseRepository::draft).optional();
+    }
+
+    public List<Draft> list(Long supplier, String status, Search page) {
+        var filter = " WHERE 1=1" + (supplier == null ? "" : " AND supplier_id=:supplier")
+                + (status == null ? "" : " AND status=:status");
+        var query = jdbc.sql(PURCHASE + filter + " ORDER BY requested_at DESC,id DESC LIMIT :limit OFFSET :offset")
+                .param("limit", page.size() + 1).param("offset", page.offset());
+        if (supplier != null) {
+            query.param("supplier", supplier);
+        }
+        if (status != null) {
+            query.param("status", status);
+        }
+        return query.query(PurchaseRepository::draft).list();
+    }
+
+    public void addLine(long purchase, long variant, PurchaseCreate.Item item) {
+        jdbc.sql("""
+                INSERT INTO purchase_order_item (purchase_order_id,product_variant_id,ordered_quantity,unit_cost)
+                VALUES (:purchase,:variant,:quantity,:cost)
+                """).param("purchase", purchase).param("variant", variant).param("quantity", item.quantity())
+                .param("cost", new BigDecimal(item.unitCost())).update();
+    }
+
+    public List<Line> items(List<Long> purchases) {
+        if (purchases.isEmpty()) {
+            return List.of();
+        }
+        return jdbc.sql("""
+                SELECT i.id,i.purchase_order_id,v.sku_code,i.ordered_quantity,i.received_quantity,i.cancelled_quantity,
+                       i.ordered_quantity-i.received_quantity-i.cancelled_quantity AS remaining_quantity,i.unit_cost
+                FROM purchase_order_item i JOIN product_variant v ON v.id=i.product_variant_id
+                WHERE i.purchase_order_id IN (:purchases) ORDER BY i.purchase_order_id,i.id
+                """).param("purchases", purchases).query((row, index) -> new Line(row.getLong("purchase_order_id"),
+                new Item(Long.toString(row.getLong("id")), row.getString("sku_code"), row.getInt("ordered_quantity"),
+                        row.getInt("received_quantity"), row.getInt("cancelled_quantity"), row.getInt("remaining_quantity"),
+                        row.getBigDecimal("unit_cost").toPlainString()))).list();
+    }
+
+    private static Draft draft(ResultSet row, int index) throws SQLException {
+        return new Draft(row.getLong("id"), row.getString("order_number"), row.getLong("supplier_id"),
+                row.getString("status"), row.getLong("requested_by_employee_id"),
+                row.getObject("approved_by_employee_id", Long.class),
+                row.getObject("requested_at", LocalDateTime.class).toInstant(ZoneOffset.UTC), row.getString("request_hash"));
+    }
+}

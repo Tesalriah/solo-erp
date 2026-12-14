@@ -1202,6 +1202,101 @@ class ErpApplicationTests {
         return browser.send("POST", route, csrf, json.writeValueAsString(Map.of("reservationId", reservation)), key);
     }
 
+    // 직원 권한, 다품목 초안, 원장 잔량, 멱등 키와 발주 요청 ID의 중복 방지를 검증한다.
+    @Test
+    void createsAndReadsPurchaseDraftsOnlyForActivePurchasers() throws Exception {
+        jdbc.sql("""
+                INSERT INTO supplier (code,name,active) VALUES
+                    ('PUR-TEST','발주 검증 거래처',true),('PUR-INACTIVE','비활성 거래처',false)
+                """).update();
+        long supplier = jdbc.sql("SELECT id FROM supplier WHERE code='PUR-TEST'").query(Long.class).single();
+        long inactive = jdbc.sql("SELECT id FROM supplier WHERE code='PUR-INACTIVE'").query(Long.class).single();
+        jdbc.sql("INSERT INTO category (code,name) VALUES ('PUR-CAT','발주 검증 분류')").update();
+        jdbc.sql("""
+                INSERT INTO product (name,category_id) SELECT '발주 검증 상품',id FROM category WHERE code='PUR-CAT'
+                """).update();
+        jdbc.sql("""
+                INSERT INTO product_variant (product_id,sku_code,color,size,purchase_cost,base_price)
+                SELECT p.id,sku.code,'네이비','M',300,500 FROM product p
+                CROSS JOIN (SELECT 'PUR-SKU-A' AS code UNION ALL SELECT 'PUR-SKU-B') sku
+                WHERE p.name='발주 검증 상품'
+                """).update();
+
+        try (var admin = new Browser(); var buyer = new Browser(); var member = new Browser();
+             var anonymous = new Browser(); var calls = Executors.newVirtualThreadPerTaskExecutor()) {
+            String adminToken = loginAdmin(admin);
+            var buyerStaff = created(admin, ADMIN_PATH, adminToken,
+                    Map.of("employeeCode", "PUR-BUYER", "name", "구매 담당자"));
+            String buyerId = buyerStaff.path("id").asString();
+            String employeePath = ADMIN_PATH + "/" + buyerId;
+            assertThat(write(admin, "POST", employeePath + "/account", adminToken,
+                    Map.of("loginId", "purchase-buyer", "password", PASSWORD)).statusCode()).isEqualTo(201);
+            var role = jdbc.sql("SELECT id FROM `role` WHERE code='PURCHASE_OPERATOR'").query(Long.class).single();
+            assertThat(write(admin, "PUT", employeePath + "/roles", adminToken,
+                    Map.of("roleIds", List.of(role.toString()))).statusCode()).isEqualTo(200);
+            assertThat(login(buyer, csrf(buyer), "purchase-buyer", PASSWORD).statusCode()).isEqualTo(200);
+            assertThat(login(member, csrf(member), "staff", PASSWORD).statusCode()).isEqualTo(200);
+            String buyerToken = csrf(buyer);
+            String route = "/api/v1/purchase-orders";
+
+            var items = List.of(Map.of("skuId", "PUR-SKU-B", "quantity", 4, "unitCost", "2500"),
+                    Map.of("skuId", "PUR-SKU-A", "quantity", 3, "unitCost", "0"));
+            var valid = Map.of("purchaseRequestId", "PUR-REQ-001", "supplierId", Long.toString(supplier), "items", items);
+            String payload = json.writeValueAsString(valid);
+            assertError(anonymous.send("GET", route, null, null), 401, "UNAUTHENTICATED");
+            assertError(member.send("POST", route, csrf(member), payload, "staff"), 403, "FORBIDDEN");
+            assertError(buyer.send("POST", route, null, payload, "csrf"), 403, "CSRF_INVALID");
+            assertError(buyer.send("POST", route, buyerToken, payload), 400, "VALIDATION_FAILED");
+            var invalidSupplier = Map.of("purchaseRequestId", "PUR-REQ-INACTIVE", "supplierId", Long.toString(inactive), "items", items);
+            assertError(buyer.send("POST", route, buyerToken, json.writeValueAsString(invalidSupplier), "inactive"),
+                    409, "STATE_CONFLICT");
+            var invalidSku = Map.of("purchaseRequestId", "PUR-REQ-MISSING", "supplierId", Long.toString(supplier), "items",
+                    List.of(items.get(0), Map.of("skuId", "PUR-SKU-MISSING", "quantity", 1, "unitCost", "100")));
+            assertError(buyer.send("POST", route, buyerToken, json.writeValueAsString(invalidSku), "missing-sku"),
+                    409, "STATE_CONFLICT");
+            assertThat(readCatalog(buyer, route + "?supplierId=" + supplier).path("items").size()).isZero();
+
+            // 서로 다른 HTTP 멱등 키로 동시에 전달한 같은 초안도 한 건만 남는다.
+            var first = calls.submit(() -> buyer.send("POST", route, buyerToken, payload, "pur-first"));
+            var retry = calls.submit(() -> buyer.send("POST", route, buyerToken, payload, "pur-second"));
+            var created = first.get();
+            var replay = retry.get();
+            assertThat(List.of(created.statusCode(), replay.statusCode())).containsExactly(201, 201);
+            var draft = body(created);
+            String code = draft.path("purchaseOrderId").asString();
+            assertThat(body(replay).path("purchaseOrderId").asString()).isEqualTo(code);
+            var reverse = Map.of("purchaseRequestId", "PUR-REQ-001", "supplierId", Long.toString(supplier), "items", items.reversed());
+            assertThat(body(buyer.send("POST", route, buyerToken, json.writeValueAsString(reverse), "pur-first"))
+                    .path("purchaseOrderId").asString()).isEqualTo(code);
+            var different = Map.of("purchaseRequestId", "PUR-REQ-001", "supplierId", Long.toString(supplier),
+                    "items", List.of(items.get(0)));
+            assertError(buyer.send("POST", route, buyerToken, json.writeValueAsString(different), "pur-third"),
+                    409, "IDEMPOTENCY_CONFLICT");
+
+            var detail = readCatalog(buyer, route + "/" + code);
+            assertThat(detail.path("status").asString()).isEqualTo("DRAFT");
+            assertThat(detail.path("requestedBy").asString()).isEqualTo(buyerId);
+            assertThat(detail.path("approvedBy").isNull()).isTrue();
+            assertThat(detail.path("items").size()).isEqualTo(2);
+            var firstItem = detail.path("items").get(0);
+            assertThat(firstItem.path("skuId").asString()).isEqualTo("PUR-SKU-A");
+            assertThat(firstItem.path("remainingQuantity").asInt()).isEqualTo(3);
+            assertThat(firstItem.path("receivedQuantity").asInt()).isZero();
+            assertThat(firstItem.path("cancelledQuantity").asInt()).isZero();
+            assertThat(detail.path("items").get(1).path("unitCost").asString()).isEqualTo("2500");
+            assertThat(readCatalog(buyer, route + "?status=DRAFT&size=1&supplierId=" + supplier).path("items").size()).isEqualTo(1);
+            assertThat(readCatalog(buyer, route + "?status=CONFIRMED&supplierId=" + supplier).path("items").size()).isZero();
+            assertError(buyer.send("GET", route + "?status=MADE_UP", null, null), 400, "VALIDATION_FAILED");
+            assertError(buyer.send("GET", route + "/PO-NOT-FOUND", null, null), 404, "NOT_FOUND");
+            assertThat(jdbc.sql("SELECT COUNT(*) FROM audit_log WHERE operation='PURCHASE_CREATE' AND target_identifier=:code")
+                    .param("code", code).query(Long.class).single()).isEqualTo(1L);
+
+            jdbc.sql("DELETE FROM employee_role WHERE employee_id=:employee")
+                    .param("employee", Long.parseLong(buyerId)).update();
+            assertError(buyer.send("GET", route + "/" + code, null, null), 403, "FORBIDDEN");
+        }
+    }
+
     private Map<String, ?> reserve(String request, String order, String sku, int quantity) {
         return Map.of("reservationRequestId", request, "externalTransactionId", order, "locationId", "RSV-WH",
                 "items", List.of(Map.of("skuId", sku, "quantity", quantity)));
