@@ -11,12 +11,14 @@ import com.soloerp.erp.catalog.dto.CatalogInput;
 import com.soloerp.erp.catalog.dto.CatalogInput.Search;
 import com.soloerp.erp.catalog.dto.CatalogResponse.Page;
 import com.soloerp.erp.idempotency.repository.OperationMemos;
+import com.soloerp.erp.inventory.repository.StockHistoryRepository;
 import com.soloerp.erp.inventory.service.InventoryWrites;
 import com.soloerp.erp.inventory.service.StaffInventory;
 import com.soloerp.erp.inventory.service.StaffLocationAccess;
 import com.soloerp.erp.transfer.dto.StockTransfer;
 import com.soloerp.erp.transfer.dto.TransferCreate;
 import com.soloerp.erp.transfer.dto.TransferDecision;
+import com.soloerp.erp.transfer.dto.TransferDispatch;
 import com.soloerp.erp.transfer.repository.TransferRepository;
 import com.soloerp.erp.transfer.repository.TransferRepository.Row;
 import com.soloerp.erp.transfer.repository.TransferRepository.TransferLine;
@@ -36,6 +38,8 @@ import tools.jackson.databind.ObjectMapper;
 public class StockTransfers {
     public static final String REQUEST_PERMISSION = "inventory:transfer";
     public static final String APPROVE_PERMISSION = "inventory:transfer-approve";
+    public static final String DISPATCH_PERMISSION = "inventory:transfer-dispatch";
+    private static final String DISPATCH = "TRANSFER_DISPATCH";
     private static final String CREATE = "TRANSFER_REQUEST";
     private static final String DECIDE = "TRANSFER_DECISION";
     private static final Set<String> STATUSES = Set.of("REQUESTED", "APPROVED", "REJECTED", "IN_TRANSIT", "EXCEPTION", "COMPLETED");
@@ -45,15 +49,17 @@ public class StockTransfers {
     private final OperationMemos memos;
     private final InventoryWrites hashes;
     private final AuditLog audit;
+    private final StockHistoryRepository history;
     private final ObjectMapper json;
 
     StockTransfers(StaffLocationAccess locations, TransferRepository transfers, OperationMemos memos,
-                   InventoryWrites hashes, AuditLog audit, ObjectMapper json) {
+                   InventoryWrites hashes, AuditLog audit, StockHistoryRepository history, ObjectMapper json) {
         this.locations = locations;
         this.transfers = transfers;
         this.memos = memos;
         this.hashes = hashes;
         this.audit = audit;
+        this.history = history;
         this.json = json;
     }
 
@@ -128,6 +134,62 @@ public class StockTransfers {
         var result = details(transfers.detail(assigned.locationId(), row.code()).orElseThrow(StockTransfers::missing));
         memos.complete(scope, DECIDE, key, 200, json.writeValueAsString(result));
         return result;
+    }
+
+    public StockTransfer dispatch(String employee, String code, String token, TransferDispatch input, String traceId) {
+        String key = InventoryWrites.key(token);
+        return hashes.transact(() -> dispatchOnce(employee, code, key, input, traceId));
+    }
+
+    private StockTransfer dispatchOnce(String employeeId, String code, String key, TransferDispatch input, String traceId) {
+        var assigned = locations.require(employeeId, null, StaffInventory.READ_PERMISSION, DISPATCH_PERMISSION);
+        var row = transfers.lockSource(assigned.locationId(), CatalogInput.code(code, "transferId"))
+                .orElseThrow(StockTransfers::missing);
+        String scope = "ERP_STAFF_" + employeeId;
+        String hash = hashes.hash(List.of(row.code(), input));
+        var memo = memos.lockMemo(scope, DISPATCH, key, hash);
+        InventoryWrites.verifyHash(hash, memo.hash());
+        if (memo.result() != null) {
+            return json.readValue(memo.result(), StockTransfer.class);
+        }
+
+        // 발송 상태가 바뀌거나 멱등 응답이 정리된 뒤에도 이미 확정된 출고를 반복하지 않는다.
+        if (row.dispatchHash() != null) {
+            InventoryWrites.verifyHash(hash, row.dispatchHash());
+        } else {
+            if (!"APPROVED".equals(row.status())) {
+                throw conflict("승인된 이동만 출고할 수 있습니다.");
+            }
+            if (transfers.activeLocation(row.sourceCode()).isEmpty()) {
+                throw conflict("활성 출발 장소에서만 출고할 수 있습니다.");
+            }
+            applyDispatch(row, input, Long.parseLong(employeeId));
+            transfers.markDispatched(row.id(), hash);
+            audit.recordSuccess("EMPLOYEE", employeeId, DISPATCH, "STOCK_TRANSFER", row.code(), traceId);
+        }
+
+        var result = details(transfers.detail(assigned.locationId(), row.code()).orElseThrow(StockTransfers::missing));
+        memos.complete(scope, DISPATCH, key, 200, json.writeValueAsString(result));
+        return result;
+    }
+
+    private void applyDispatch(Row row, TransferDispatch input, long employee) {
+        var quantities = input.items().stream().collect(Collectors.toMap(TransferCreate.Item::skuId, TransferCreate.Item::quantity));
+        var lines = transfers.dispatchLines(row.id(), row.sourceId(), List.copyOf(quantities.keySet()));
+        if (lines.size() != quantities.size()) {
+            throw conflict("승인된 이동 품목만 출고할 수 있습니다.");
+        }
+        for (var line : lines) {
+            int quantity = quantities.get(line.sku().toUpperCase(Locale.ROOT));
+            if (quantity > line.requested()) {
+                throw conflict("요청 수량을 초과하여 출고할 수 없습니다.");
+            }
+            if (line.inventoryId() == null || !transfers.removeAvailable(line.inventoryId(), quantity)) {
+                throw new ApiProblem(HttpStatus.CONFLICT, "INSUFFICIENT_STOCK", "출고할 가용재고가 부족합니다.");
+            }
+            transfers.recordDispatch(line.lineId(), quantity, employee);
+            history.record(line.inventoryId(), DISPATCH, row.code(), -quantity, 0, employee);
+        }
     }
 
     public Page<StockTransfer> list(String employee, String location, String status, Search page) {
