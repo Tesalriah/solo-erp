@@ -1646,6 +1646,54 @@ class ErpApplicationTests {
             assertThat(saleStock("TR-WH", "TR-SKU")).containsExactly(1, 1);
 
 
+            // 일부만 도착하면 남은 수량을 유지하고 다른 직원의 재전송에도 재고를 한 번만 증가시킨다.
+            String arrivalPath = route + "/" + code + "/receipts";
+            String receivingToken = csrf(receiver);
+            String partial = json.writeValueAsString(Map.of("arrivalRequestId", "TR-ARR-1",
+                    "items", List.of(Map.of("skuId", "TR-SKU", "observedQuantity", 2),
+                            Map.of("skuId", "TR-SKU-Z", "observedQuantity", 2))));
+            assertError(worker.send("POST", arrivalPath, workerToken, partial, "wrong-arrival-site"), 404, "NOT_FOUND");
+            var firstArrival = receiver.send("POST", arrivalPath, receivingToken, partial, "first-arrival");
+            assertThat(firstArrival.statusCode()).isEqualTo(200);
+            var firstReceipt = body(firstArrival);
+            assertThat(firstReceipt.path("status").asString()).isEqualTo("IN_TRANSIT");
+            assertThat(firstReceipt.path("items").get(0).path("inTransitQuantity").asInt()).isEqualTo(2);
+            assertThat(firstReceipt.path("items").get(1).path("inTransitQuantity").asInt()).isZero();
+            assertThat(receiver.send("POST", arrivalPath, receivingToken, partial, "first-arrival-again").statusCode()).isEqualTo(200);
+            assertThat(saleStock("TR-STORE", "TR-SKU")).containsExactly(2, 0);
+            String rest = json.writeValueAsString(Map.of("arrivalRequestId", "TR-ARR-DONE",
+                    "items", List.of(Map.of("skuId", "TR-SKU", "observedQuantity", 2))));
+            assertThat(body(receiver.send("POST", arrivalPath, receivingToken, rest, "arrival-done"))
+                    .path("status").asString()).isEqualTo("COMPLETED");
+
+            jdbc.sql("""
+                    UPDATE inventory i JOIN product_variant v ON v.id=i.product_variant_id
+                    JOIN location l ON l.id=i.location_id SET i.on_hand_quantity=3
+                    WHERE l.code='TR-WH' AND v.sku_code='TR-SKU'
+                    """).update();
+            changed.put("transferRequestId", "TR-REQ-EXCESS");
+            var excessRequest = worker.send("POST", route, workerToken, json.writeValueAsString(changed), "request-excess");
+            assertThat(excessRequest.statusCode()).isEqualTo(201);
+            String excessCode = body(excessRequest).path("transferId").asString();
+            String excessPath = route + "/" + excessCode;
+            assertThat(approver.send("POST", excessPath + "/decisions", reviewerToken, approval, "approve-excess").statusCode())
+                    .isEqualTo(200);
+            String dispatchExcess = json.writeValueAsString(Map.of("items", List.of(Map.of("skuId", "TR-SKU", "quantity", 2))));
+            assertThat(worker.send("POST", excessPath + "/dispatches", workerToken, dispatchExcess, "dispatch-excess").statusCode())
+                    .isEqualTo(200);
+            String excess = json.writeValueAsString(Map.of("arrivalRequestId", "TR-ARR-EXCESS",
+                    "items", List.of(Map.of("skuId", "TR-SKU", "observedQuantity", 3))));
+            var excessReceipt = receiver.send("POST", excessPath + "/receipts", receivingToken, excess, "arrival-excess");
+            assertThat(excessReceipt.statusCode()).isEqualTo(200);
+            assertThat(body(excessReceipt).path("status").asString()).isEqualTo("EXCEPTION");
+            assertThat(saleStock("TR-STORE", "TR-SKU")).containsExactly(6, 0);
+            assertThat(jdbc.sql("""
+                    SELECT e.observed_quantity-e.confirmed_quantity FROM stock_transfer_event e
+                    JOIN stock_transfer_item ti ON ti.id=e.transfer_item_id JOIN stock_transfer t ON t.id=ti.stock_transfer_id
+                    WHERE t.transfer_number=:code AND e.event_type='ARRIVAL'
+                    """).param("code", excessCode).query(Integer.class).single()).isEqualTo(1);
+
+
             changed.put("transferRequestId", "TR-REQ-REJECT");
             var rejectRecord = worker.send("POST", route, workerToken, json.writeValueAsString(changed), "request-rejection");
             assertThat(rejectRecord.statusCode()).isEqualTo(201);

@@ -5,6 +5,7 @@ import com.soloerp.erp.catalog.dto.CatalogInput.Search;
 import com.soloerp.erp.catalog.dto.CatalogResponse.Page;
 import com.soloerp.erp.inventory.service.StaffInventory;
 import com.soloerp.erp.transfer.dto.StockTransfer;
+import com.soloerp.erp.transfer.dto.TransferArrival;
 import com.soloerp.erp.transfer.dto.TransferCreate;
 import com.soloerp.erp.transfer.dto.TransferDecision;
 import com.soloerp.erp.transfer.dto.TransferDispatch;
@@ -78,6 +79,19 @@ public class StockTransferController {
                                   @RequestBody JsonNode body, @AuthenticationPrincipal StaffPrincipal staff,
                                   HttpServletResponse response) {
         return transfers.dispatch(staff.session().employeeId(), id, key, TransferDispatch.from(body),
+                response.getHeader(TraceIdFilter.TRACE_HEADER));
+    }
+
+    // 도착 장소 담당자의 실측과 입고, 남은 이동 수량을 함께 반영한다.
+    @PostMapping(path = "/{id}/receipts", consumes = MediaType.APPLICATION_JSON_VALUE)
+    @PreAuthorize("hasAuthority('PERMISSION_" + StaffInventory.READ_PERMISSION + "') and hasAuthority('PERMISSION_"
+            + StockTransfers.ARRIVAL_PERMISSION + "')")
+    @io.swagger.v3.oas.annotations.parameters.RequestBody(required = true,
+            content = @Content(schema = @Schema(implementation = TransferArrival.class)))
+    public StockTransfer arrive(@PathVariable String id, @RequestHeader(name = "Idempotency-Key", required = false) String key,
+                                @RequestBody JsonNode body, @AuthenticationPrincipal StaffPrincipal staff,
+                                HttpServletResponse response) {
+        return transfers.arrive(staff.session().employeeId(), id, key, TransferArrival.from(body),
                 response.getHeader(TraceIdFilter.TRACE_HEADER));
     }
 
