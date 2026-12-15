@@ -1,0 +1,275 @@
+package com.soloerp.pos.auth;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.io.IOException;
+import java.net.CookieManager;
+import java.net.CookiePolicy;
+import java.net.InetSocketAddress;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpServer;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.web.server.LocalServerPort;
+import org.springframework.context.annotation.Import;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.RestController;
+import org.testcontainers.junit.jupiter.Container;
+import org.testcontainers.junit.jupiter.Testcontainers;
+import org.testcontainers.mysql.MySQLContainer;
+
+import tools.jackson.databind.ObjectMapper;
+
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+@Testcontainers
+@Import(PosSessionIntegrationTests.StoreProbe.class)
+class PosSessionIntegrationTests {
+    private static final String COOKIE = "SOLOERP_POS_SESSION";
+    private static final String LOGIN_ID = "pos-fixture";
+    private static final String PASSWORD = UUID.randomUUID() + "비".repeat(92);
+    private static final String CSRF = "/api/v1/auth/csrf";
+    private static final String SESSIONS = "/api/v1/auth/sessions";
+    private static final String SESSION = "/api/v1/auth/session";
+    private static final String STORE_WORK = "/api/v1/test/store-work";
+    private static final AtomicInteger LOOKUP_STATUS = new AtomicInteger(200);
+    private static final AtomicInteger LOOKUPS = new AtomicInteger();
+    private static final AtomicInteger EXECUTIONS = new AtomicInteger();
+    private static final HttpServer ERP = startErp();
+
+    @Container
+    static final MySQLContainer mysql = new MySQLContainer("mysql:8.4").withDatabaseName("pos_auth_test");
+
+    @LocalServerPort
+    int port;
+
+    @Autowired
+    JdbcClient jdbc;
+
+    @Autowired
+    ObjectMapper json;
+
+    private final CookieManager cookies = new CookieManager(null, CookiePolicy.ACCEPT_ALL);
+    private final HttpClient browser = HttpClient.newBuilder().cookieHandler(cookies).build();
+
+    // Flyway를 실행한 격리 MySQL과 실제 TCP 연결을 사용하는 ERP 모의 서버를 연결한다.
+    @DynamicPropertySource
+    static void configure(DynamicPropertyRegistry properties) {
+        properties.add("spring.datasource.url", mysql::getJdbcUrl);
+        properties.add("spring.datasource.username", mysql::getUsername);
+        properties.add("spring.datasource.password", mysql::getPassword);
+        properties.add("pos.erp.url", () -> "http://127.0.0.1:" + ERP.getAddress().getPort());
+        properties.add("pos.erp.client-id", () -> "pos-fixture");
+        properties.add("pos.erp.client-secret", () -> "fixture-only");
+        properties.add("server.servlet.session.cookie.secure", () -> false);
+    }
+
+    @BeforeAll
+    static void createStaff(@Autowired JdbcClient jdbc, @Autowired PasswordEncoder passwords) {
+        jdbc.sql("""
+                INSERT INTO store (id, code, name, erp_location_code) VALUES
+                    (10, 'SEOUL', '서울점', 'STORE-SEOUL'), (20, 'BUSAN', '부산점', 'STORE-BUSAN')
+                """).update();
+        jdbc.sql("INSERT INTO employee (id, erp_employee_code, store_id) VALUES (30, 'EMP-30', 10)").update();
+        jdbc.sql("""
+                INSERT INTO user_account (id, employee_id, login_id, password_hash) VALUES (40, 30, :login, :hash)
+                """).param("login", LOGIN_ID).param("hash", passwords.encode(PASSWORD)).update();
+    }
+
+    @BeforeEach
+    void reset() {
+        jdbc.sql("UPDATE employee SET store_id = 10 WHERE id = 30").update();
+        jdbc.sql("UPDATE user_account SET active = TRUE WHERE id = 40").update();
+        LOOKUP_STATUS.set(200);
+        LOOKUPS.set(0);
+        EXECUTIONS.set(0);
+    }
+
+    @AfterAll
+    static void stopErp() {
+        ERP.stop(0);
+    }
+
+    // 쿠키 범위와 CSRF 교체를 확인하고, ERP 장애가 발생해도 안전하게 로그아웃한다.
+    @Test
+    void rotatesSessionAndCsrfThenLogsOutDuringErpOutage() throws Exception {
+        var csrf = send("GET", CSRF, null, null);
+        assertEquals(200, csrf.statusCode(), csrf.body());
+        var setCookie = csrf.headers().firstValue("Set-Cookie").orElseThrow();
+        assertTrue(setCookie.startsWith(COOKIE + "="), setCookie);
+        assertTrue(setCookie.contains("HttpOnly"), setCookie);
+        assertTrue(setCookie.contains("SameSite=Lax"), setCookie);
+        assertFalse(setCookie.contains("Domain="), setCookie);
+        var before = sessionCookie();
+        var oldToken = token(csrf);
+        assertTrue(oldToken.matches("[A-Za-z0-9_-]{1,64}"), oldToken);
+
+        var login = login(oldToken);
+        assertEquals(200, login.statusCode(), login.body());
+        assertNotEquals(before, sessionCookie());
+        assertEquals(json.readTree("""
+                {"employeeId":"30","displayName":"pos-fixture","storeId":"10","locationId":"STORE-SEOUL"}
+                """), json.readTree(login.body()));
+        assertEquals(200, send("GET", SESSION, null, null).statusCode());
+        assertEquals(2, LOOKUPS.get());
+
+        assertError(403, "CSRF_INVALID", send("DELETE", SESSION, oldToken, null));
+        var freshToken = token(send("GET", CSRF, null, null));
+        LOOKUP_STATUS.set(503);
+        assertEquals(204, send("DELETE", SESSION, freshToken, null).statusCode());
+        assertEquals(2, LOOKUPS.get());
+        assertError(401, "UNAUTHENTICATED", send("GET", SESSION, null, null));
+    }
+
+    // 잘못된 자격증명, CSRF 누락, 다른 매장 지정을 ERP 호출 전에 거절한다.
+    @Test
+    void rejectsInvalidCredentialsCsrfAndInjectedStore() throws Exception {
+        var goodToken = token(send("GET", CSRF, null, null));
+        assertError(403, "CSRF_INVALID", login(null));
+        assertError(401, "UNAUTHENTICATED", send("POST", SESSIONS, goodToken,
+                "{\"loginId\":\"pos-fixture\",\"password\":\"wrong\"}"));
+        assertError(400, "VALIDATION_FAILED", send("POST", SESSIONS, goodToken,
+                "{\"loginId\":\"pos-fixture\",\"password\":\"wrong\",\"storeId\":\"20\"}"));
+        assertError(400, "VALIDATION_FAILED", send("POST", SESSIONS, goodToken,
+                "{\"loginId\":\"pos-fixture\",\"password\":1234}"));
+        assertEquals(0, LOOKUPS.get());
+        assertError(401, "UNAUTHENTICATED", send("GET", SESSION, null, null));
+    }
+
+    // ERP가 소속을 확인하지 못하면 로그인 세션이 생기지 않는다.
+    @Test
+    void doesNotEstablishSessionUntilErpConfirmsMembership() throws Exception {
+        var csrf = token(send("GET", CSRF, null, null));
+        LOOKUP_STATUS.set(403);
+        assertError(403, "FORBIDDEN", login(csrf));
+        LOOKUP_STATUS.set(503);
+        assertError(503, "ERP_UNAVAILABLE", login(csrf));
+        assertError(401, "UNAUTHENTICATED", send("GET", SESSION, null, null));
+        LOOKUP_STATUS.set(200);
+        assertEquals(200, login(csrf).statusCode());
+    }
+
+    // 로그인 직후의 권한을 재사용하지 않고 매장 요청마다 ERP에 소속을 조회한다.
+    @Test
+    void blocksStoreWorkImmediatelyOnRevocationOrOutage() throws Exception {
+        assertEquals(200, login(token(send("GET", CSRF, null, null))).statusCode());
+        assertEquals(200, send("GET", STORE_WORK, null, null).statusCode());
+        LOOKUP_STATUS.set(404);
+        assertError(403, "FORBIDDEN", send("GET", STORE_WORK, null, null));
+        LOOKUP_STATUS.set(503);
+        assertError(503, "ERP_UNAVAILABLE", send("GET", STORE_WORK, null, null));
+        assertEquals(1, EXECUTIONS.get());
+        LOOKUP_STATUS.set(200);
+        assertEquals(200, send("GET", STORE_WORK, null, null).statusCode());
+        assertEquals(5, LOOKUPS.get());
+        assertEquals(2, EXECUTIONS.get());
+    }
+
+    // POS 매장 재배정과 계정 비활성화는 기존 세션에서 즉시 반영한다.
+    @Test
+    void blocksSessionsBoundToAnOldStoreOrInactiveAccount() throws Exception {
+        assertEquals(200, login(token(send("GET", CSRF, null, null))).statusCode());
+        jdbc.sql("UPDATE employee SET store_id = 20 WHERE id = 30").update();
+        assertError(403, "FORBIDDEN", send("GET", SESSION, null, null));
+        jdbc.sql("UPDATE employee SET store_id = 10 WHERE id = 30").update();
+        jdbc.sql("UPDATE user_account SET active = FALSE WHERE id = 40").update();
+        assertError(403, "FORBIDDEN", send("GET", STORE_WORK, null, null));
+        assertEquals(1, LOOKUPS.get());
+        assertEquals(0, EXECUTIONS.get());
+    }
+
+    private HttpResponse<String> login(String csrf) throws Exception {
+        return send("POST", SESSIONS, csrf,
+                "{\"loginId\":\"" + LOGIN_ID + "\",\"password\":\"" + PASSWORD + "\"}");
+    }
+
+    private HttpResponse<String> send(String method, String path, String csrf, String body) throws Exception {
+        var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + path));
+        if (csrf != null) {
+            request.header("X-CSRF-Token", csrf);
+        }
+        if (body != null) {
+            request.header("Content-Type", "application/json");
+        }
+        return browser.send(request.method(method, body == null ? HttpRequest.BodyPublishers.noBody()
+                        : HttpRequest.BodyPublishers.ofString(body)).build(),
+                HttpResponse.BodyHandlers.ofString());
+    }
+
+    private String token(HttpResponse<String> response) {
+        return json.readTree(response.body()).path("token").asString();
+    }
+
+    private String sessionCookie() {
+        return cookies.getCookieStore().getCookies().stream().filter(cookie -> COOKIE.equals(cookie.getName()))
+                .findFirst().orElseThrow().getValue();
+    }
+
+    private void assertError(int status, String code, HttpResponse<String> response) {
+        assertEquals(status, response.statusCode(), response.body());
+        var result = json.readTree(response.body());
+        assertEquals(code, result.path("code").asString(), response.body());
+        assertEquals(response.headers().firstValue("X-Trace-Id").orElseThrow(), result.path("traceId").asString());
+    }
+
+    private static HttpServer startErp() {
+        try {
+            var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+            server.createContext("/oauth2/token", request -> respond(request, 200, """
+                    {"access_token":"pos-fixture-token","token_type":"Bearer","expires_in":300,"scope":"pos-staff:read"}
+                    """));
+            server.createContext("/api/v1/employees/EMP-30/pos-access", request -> {
+                LOOKUPS.incrementAndGet();
+                if (!"locationId=STORE-SEOUL".equals(request.getRequestURI().getQuery())
+                        || !"Bearer pos-fixture-token".equals(request.getRequestHeaders().getFirst("Authorization"))) {
+                    respond(request, 400, "{}");
+                    return;
+                }
+                respond(request, LOOKUP_STATUS.get(), """
+                        {"employeeCode":"EMP-30","employmentStatus":"ACTIVE","locationId":"STORE-SEOUL"}
+                        """);
+            });
+            server.start();
+            return server;
+        } catch (IOException error) {
+            throw new IllegalStateException("ERP 테스트 서버를 시작할 수 없습니다.", error);
+        }
+    }
+
+    private static void respond(HttpExchange request, int status, String body) throws IOException {
+        try (request) {
+            var bytes = body.getBytes(StandardCharsets.UTF_8);
+            request.getResponseHeaders().set("Content-Type", "application/json");
+            request.sendResponseHeaders(status, bytes.length);
+            request.getResponseBody().write(bytes);
+        }
+    }
+
+    @RestController
+    static class StoreProbe {
+        // 권한 검사에 실패하면 매장 데이터에 해당하는 핸들러가 실행되지 않았는지 확인한다.
+        @GetMapping(STORE_WORK)
+        String readStore() {
+            EXECUTIONS.incrementAndGet();
+            return "allowed";
+        }
+    }
+}

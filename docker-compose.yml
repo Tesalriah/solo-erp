@@ -98,6 +98,10 @@ services:
       DB_HOST: pos-db
       DB_PORT: "3306"
       DB_PASSWORD: ${POS_DB_PASSWORD:?set POS_DB_PASSWORD in .env}
+      ERP_API_URL: http://erp-backend:8080
+      ERP_POS_CLIENT_ID: ${ERP_POS_CLIENT_ID:-}
+      ERP_POS_CLIENT_SECRET: ${ERP_POS_CLIENT_SECRET:-}
+      POS_SESSION_COOKIE_SECURE: ${POS_SESSION_COOKIE_SECURE:-false}
       SPRING_THREADS_VIRTUAL_ENABLED: ${SPRING_THREADS_VIRTUAL_ENABLED:-true}
     depends_on:
       pos-db:
