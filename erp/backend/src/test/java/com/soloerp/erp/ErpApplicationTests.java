@@ -1548,7 +1548,7 @@ class ErpApplicationTests {
                 """).update();
         jdbc.sql("""
                 INSERT INTO inventory (product_variant_id,location_id,on_hand_quantity,reserved_quantity)
-                SELECT v.id,l.id,1,1 FROM product_variant v CROSS JOIN location l
+                SELECT v.id,l.id,3,1 FROM product_variant v CROSS JOIN location l
                 WHERE v.sku_code='TR-SKU-Z' AND l.code='TR-WH'
                 """).update();
 
@@ -1613,24 +1613,35 @@ class ErpApplicationTests {
             String dispatchBody = json.writeValueAsString(Map.of("items", items));
             assertError(approver.send("POST", dispatchPath, reviewerToken, dispatchBody, "no-dispatch-permission"), 403, "FORBIDDEN");
             assertError(receiver.send("POST", dispatchPath, csrf(receiver), dispatchBody, "wrong-dispatch-site"), 404, "NOT_FOUND");
-            assertError(worker.send("POST", dispatchPath, workerToken, dispatchBody, "dispatch-retry"),
-                    409, "INSUFFICIENT_STOCK");
-            assertThat(saleStock("TR-WH", "TR-SKU")).containsExactly(5, 1);
-            assertThat(readCatalog(worker, route + "/" + code).path("status").asString()).isEqualTo("APPROVED");
-            assertThat(jdbc.sql("SELECT COUNT(*) FROM inventory_history WHERE reference_id=:code")
-                    .param("code", code).query(Long.class).single()).isZero();
+            // 승인 이후의 새 예약도 출고 시점의 가용량 계산에 포함한다.
+            var shop = serviceJwtTokens.issue("transfer-verification-shop", List.of("reservations:read", "reservations:write"),
+                    List.of("TR-WH"), "SHOP");
+            String channelRoute = "/api/v1/inventory-reservations";
+            try (var client = HttpClient.newHttpClient()) {
+                var lateReservation = reservationRequest(client, "POST", channelRoute, shop, "reserve-after-approval",
+                        Map.of("reservationRequestId", "TR-LATE-RSV", "externalTransactionId", "TR-LATE-ORDER",
+                                "locationId", "TR-WH", "items", List.of(Map.of("skuId", "TR-SKU-Z", "quantity", 2))));
+                assertThat(lateReservation.statusCode()).isEqualTo(201);
+                String reservedId = body(lateReservation).path("reservationId").asString();
+                assertError(worker.send("POST", dispatchPath, workerToken, dispatchBody, "dispatch-retry"),
+                        409, "INSUFFICIENT_STOCK");
+                assertThat(saleStock("TR-WH", "TR-SKU")).containsExactly(5, 1);
+                assertThat(readCatalog(worker, route + "/" + code).path("status").asString()).isEqualTo("APPROVED");
+                assertThat(jdbc.sql("SELECT COUNT(*) FROM inventory_history WHERE reference_id=:code")
+                        .param("code", code).query(Long.class).single()).isZero();
+                assertThat(reservationRequest(client, "DELETE", channelRoute + "/" + reservedId, shop,
+                        "release-before-dispatch", null).statusCode()).isEqualTo(204);
+            }
 
-            jdbc.sql("""
-                    UPDATE inventory i JOIN product_variant v ON v.id=i.product_variant_id
-                    JOIN location l ON l.id=i.location_id SET i.on_hand_quantity=3
-                    WHERE l.code='TR-WH' AND v.sku_code='TR-SKU-Z'
-                    """).update();
+
             var a = calls.submit(() -> worker.send("POST", dispatchPath, workerToken, dispatchBody, "dispatch-retry"));
             var b = calls.submit(() -> worker.send("POST", dispatchPath, workerToken, dispatchBody, "dispatch-parallel"));
             var response = a.get();
             assertThat(List.of(response.statusCode(), b.get().statusCode())).containsExactly(200, 200);
             var departed = body(response);
             assertThat(departed.path("status").asString()).isEqualTo("IN_TRANSIT");
+            assertThat(transferStockTotal("TR-SKU", code)).isEqualTo(5);
+            assertThat(transferStockTotal("TR-SKU-Z", code)).isEqualTo(3);
             assertThat(departed.path("items").get(0).path("inTransitQuantity").asInt()).isEqualTo(4);
             assertThat(departed.path("items").get(1).path("inTransitQuantity").asInt()).isEqualTo(2);
             assertThat(saleStock("TR-WH", "TR-SKU")).containsExactly(1, 1);
@@ -1657,8 +1668,12 @@ class ErpApplicationTests {
                     "items", List.of(Map.of("skuId", "TR-SKU", "observedQuantity", 2),
                             Map.of("skuId", "TR-SKU-Z", "observedQuantity", 2))));
             assertError(worker.send("POST", arrivalPath, workerToken, partial, "wrong-arrival-site"), 404, "NOT_FOUND");
-            var firstArrival = receiver.send("POST", arrivalPath, receivingToken, partial, "first-arrival");
-            assertThat(firstArrival.statusCode()).isEqualTo(200);
+            var arrivalOne = calls.submit(() -> receiver.send("POST", arrivalPath, receivingToken, partial, "first-arrival"));
+            var arrivalTwo = calls.submit(() -> receiver.send("POST", arrivalPath, receivingToken, partial, "parallel-arrival"));
+            var firstArrival = arrivalOne.get();
+            assertThat(List.of(firstArrival.statusCode(), arrivalTwo.get().statusCode())).containsExactly(200, 200);
+            assertThat(transferStockTotal("TR-SKU", code)).isEqualTo(5);
+            assertThat(transferStockTotal("TR-SKU-Z", code)).isEqualTo(3);
             var firstReceipt = body(firstArrival);
             assertThat(firstReceipt.path("status").asString()).isEqualTo("IN_TRANSIT");
             assertThat(firstReceipt.path("items").get(0).path("inTransitQuantity").asInt()).isEqualTo(2);
@@ -1762,6 +1777,20 @@ class ErpApplicationTests {
             assertThat(body(rejected).path("status").asString()).isEqualTo("REJECTED");
         }
     }
+
+    private long transferStockTotal(String sku, String transfer) {
+        return jdbc.sql("""
+                SELECT
+                    COALESCE((SELECT SUM(i.on_hand_quantity)
+                              FROM inventory i JOIN product_variant v ON v.id=i.product_variant_id
+                              JOIN location l ON l.id=i.location_id WHERE v.sku_code=:sku AND l.code IN ('TR-WH','TR-STORE')),0)
+                    + COALESCE((SELECT SUM(i.shipped_quantity-i.received_quantity-i.approved_loss_quantity)
+                                FROM stock_transfer_item i JOIN stock_transfer t ON t.id=i.stock_transfer_id
+                                JOIN product_variant v ON v.id=i.product_variant_id
+                                WHERE v.sku_code=:sku AND t.transfer_number=:transfer),0)
+                """).param("sku", sku).param("transfer", transfer).query(Long.class).single();
+    }
+
 
     private String transferEmployee(Browser admin, String token, Browser staff, String loginId, String location, List<String> roles)
             throws Exception {
