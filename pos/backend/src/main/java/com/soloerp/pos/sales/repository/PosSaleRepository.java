@@ -19,6 +19,8 @@ public class PosSaleRepository {
     private static final String STORE_SALES = """
             SELECT id, external_transaction_id, store_id, status, integration_status, completed_at
             FROM sales WHERE store_id = :storeId
+                AND (erp_reservation_id IS NOT NULL
+                    OR NOT EXISTS (SELECT 1 FROM sale_creation_key k WHERE k.sale_id = sales.id))
             """;
 
     private final JdbcClient jdbc;

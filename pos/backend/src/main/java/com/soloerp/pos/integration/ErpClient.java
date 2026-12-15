@@ -45,15 +45,27 @@ public class ErpClient {
 
     // 요청에 필요한 범위의 토큰만 사용하고 ERP가 401을 반환하면 한 차례 갱신한다.
     public <T> T get(String scope, Function<UriBuilder, URI> uri, Class<T> type) {
+        return withToken(scope, token -> get(token, uri, type));
+    }
+
+    // 예약 생성 요청은 로컬 판매 ID에서 파생한 멱등 키로 전달한다.
+    public <T> T post(String scope, String path, String key, Object input, Class<T> type) {
+        return withToken(scope, token -> http.post().uri(path)
+                .headers(headers -> headers.setBearerAuth(token.value())).header("Idempotency-Key", key)
+                .contentType(MediaType.APPLICATION_JSON).accept(MediaType.APPLICATION_JSON)
+                .body(input).retrieve().body(type));
+    }
+
+    private <T> T withToken(String scope, Function<CachedToken, T> call) {
         var used = token(scope);
         try {
-            return get(used, uri, type);
+            return call.apply(used);
         } catch (RestClientResponseException rejected) {
             if (!HttpStatus.UNAUTHORIZED.equals(rejected.getStatusCode())) {
                 throw rejected;
             }
             tokens.remove(scope, used);
-            return get(token(scope), uri, type);
+            return call.apply(token(scope));
         }
     }
 
