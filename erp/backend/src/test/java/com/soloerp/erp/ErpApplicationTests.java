@@ -1776,6 +1776,86 @@ class ErpApplicationTests {
         return id;
     }
 
+    // 실사 등록은 정상·예약 장부를 유지하며 예약보다 적게 실측된 SKU만 신규 예약을 막는다.
+    @Test
+    void recordsCountSnapshotsAndHoldsConflictingReservations() throws Exception {
+        jdbc.sql("""
+                INSERT INTO location (code,name,type) VALUES
+                    ('CNT-WH','실사 검증 창고','WAREHOUSE'),('CNT-OTHER','다른 실사 창고','WAREHOUSE')
+                """).update();
+        jdbc.sql("INSERT INTO category (code,name) VALUES ('CNT-CAT','실사 검증 분류')").update();
+        jdbc.sql("""
+                INSERT INTO product (name,category_id) SELECT '실사 검증 상품',id FROM category WHERE code='CNT-CAT'
+                """).update();
+        jdbc.sql("""
+                INSERT INTO product_variant (product_id,sku_code,color,size,purchase_cost,base_price)
+                SELECT p.id,v.code,'블랙','M',300,500 FROM product p
+                CROSS JOIN (SELECT 'CNT-SKU-A' AS code UNION ALL SELECT 'CNT-SKU-B') v WHERE p.name='실사 검증 상품'
+                """).update();
+        jdbc.sql("""
+                INSERT INTO inventory (product_variant_id,location_id,on_hand_quantity,defective_quantity)
+                SELECT v.id,l.id,10,2 FROM product_variant v CROSS JOIN location l
+                WHERE v.sku_code IN ('CNT-SKU-A','CNT-SKU-B') AND l.code='CNT-WH'
+                """).update();
+
+        try (var admin = new Browser(); var worker = new Browser(); var outsider = new Browser();
+             var client = HttpClient.newHttpClient(); var calls = Executors.newVirtualThreadPerTaskExecutor()) {
+            String adminToken = loginAdmin(admin);
+            String role = jdbc.sql("SELECT id FROM `role` WHERE code='INVENTORY_OPERATOR'").query(Long.class).single().toString();
+            String workerId = transferEmployee(admin, adminToken, worker, "count-worker", "CNT-WH", List.of(role));
+            transferEmployee(admin, adminToken, outsider, "count-outsider", "CNT-OTHER", List.of(role));
+            String csrf = csrf(worker);
+            var channel = serviceJwtTokens.issue("count-shop", List.of("reservations:read", "reservations:write"),
+                    List.of("CNT-WH"), "SHOP");
+            String reservationsRoute = "/api/v1/inventory-reservations";
+            var previous = reservationRequest(client, "POST", reservationsRoute, channel, "cnt-reservation",
+                    Map.of("reservationRequestId", "CNT-REQ-PREV", "externalTransactionId", "CNT-ORDER-PREV",
+                            "locationId", "CNT-WH", "items", List.of(Map.of("skuId", "CNT-SKU-A", "quantity", 6))));
+            assertThat(previous.statusCode()).isEqualTo(201);
+            String activeReservation = body(previous).path("reservationId").asString();
+            String route = "/api/v1/stock-counts";
+            String payload = json.writeValueAsString(Map.of("countRequestId", "COUNT-R1", "locationId", "CNT-WH", "reason", "정기 실사",
+                    "items", List.of(Map.of("skuId", "CNT-SKU-A", "countedQuantity", 4),
+                            Map.of("skuId", "CNT-SKU-B", "countedQuantity", 7))));
+            assertError(worker.send("POST", route, null, payload, "csrf"), 403, "CSRF_INVALID");
+            assertError(outsider.send("POST", route, csrf(outsider), payload, "other"), 403, "FORBIDDEN");
+
+            var first = calls.submit(() -> worker.send("POST", route, csrf, payload, "count-key1"));
+            var duplicate = calls.submit(() -> worker.send("POST", route, csrf, payload, "count-key2"));
+            var created = first.get();
+            var replay = duplicate.get();
+            assertThat(List.of(created.statusCode(), replay.statusCode())).containsExactly(201, 201);
+            var result = body(created);
+            String code = result.path("stockCountId").asString();
+            assertThat(body(replay).path("stockCountId").asString()).isEqualTo(code);
+            assertThat(result.path("status").asString()).isEqualTo("ON_HOLD");
+            assertThat(result.path("requestedBy").asString()).isEqualTo(workerId);
+            var firstLine = result.path("items").get(0);
+            assertThat(firstLine.path("bookQuantity").asInt()).isEqualTo(10);
+            assertThat(firstLine.path("reservedAtCount").asInt()).isEqualTo(6);
+            assertThat(firstLine.path("hold").asBoolean()).isTrue();
+            assertThat(result.path("items").get(1).path("hold").asBoolean()).isFalse();
+            assertThat(saleStock("CNT-WH", "CNT-SKU-A")).containsExactly(10, 6);
+            assertThat(readCatalog(worker, route + "?status=ON_HOLD").path("items").size()).isEqualTo(1);
+            assertError(outsider.send("GET", route + "/" + code, null, null), 404, "NOT_FOUND");
+
+            assertThat(body(channelGet(client, reservationsRoute + "/" + activeReservation, channel)).path("status").asString())
+                    .isEqualTo("ACTIVE");
+            assertError(reservationRequest(client, "POST", reservationsRoute, channel, "cnt-reservation-new",
+                    Map.of("reservationRequestId", "CNT-REQ-NEW", "externalTransactionId", "CNT-ORDER-NEW",
+                            "locationId", "CNT-WH", "items", List.of(Map.of("skuId", "CNT-SKU-A", "quantity", 1)))),
+                    409, "RESERVATION_ON_HOLD");
+            assertThat(reservationRequest(client, "POST", reservationsRoute, channel, "cnt-reservation-other",
+                    Map.of("reservationRequestId", "CNT-REQ-OTHER", "externalTransactionId", "CNT-ORDER-OTHER",
+                            "locationId", "CNT-WH", "items", List.of(Map.of("skuId", "CNT-SKU-B", "quantity", 1))))
+                    .statusCode()).isEqualTo(201);
+            assertThat(jdbc.sql("""
+                    SELECT COUNT(*) FROM inventory_history WHERE reference_id=:reference AND event_type='STOCK_COUNT_HOLD'
+                    """).param("reference", code).query(Long.class).single()).isEqualTo(1L);
+        }
+    }
+
+
     private Map<String, ?> reserve(String request, String order, String sku, int quantity) {
         return Map.of("reservationRequestId", request, "externalTransactionId", order, "locationId", "RSV-WH",
                 "items", List.of(Map.of("skuId", sku, "quantity", quantity)));
