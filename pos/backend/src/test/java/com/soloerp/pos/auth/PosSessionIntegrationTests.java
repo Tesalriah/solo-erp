@@ -49,6 +49,13 @@ class PosSessionIntegrationTests {
     private static final String CSRF = "/api/v1/auth/csrf";
     private static final String SESSIONS = "/api/v1/auth/sessions";
     private static final String SESSION = "/api/v1/auth/session";
+    private static final String PRODUCTS = "/api/v1/products";
+    private static final String STOCK = "/api/v1/inventories/";
+    private static final AtomicInteger CATALOG_STATUS = new AtomicInteger(200);
+    private static final AtomicInteger STOCK_STATUS = new AtomicInteger(200);
+    private static final AtomicInteger PRODUCT_CALLS = new AtomicInteger();
+    private static final AtomicInteger STOCK_CALLS = new AtomicInteger();
+    private static volatile String stockLocation = "STORE-SEOUL";
     private static final String STORE_WORK = "/api/v1/test/store-work";
     private static final AtomicInteger LOOKUP_STATUS = new AtomicInteger(200);
     private static final AtomicInteger LOOKUPS = new AtomicInteger();
@@ -101,6 +108,11 @@ class PosSessionIntegrationTests {
         LOOKUP_STATUS.set(200);
         LOOKUPS.set(0);
         EXECUTIONS.set(0);
+        CATALOG_STATUS.set(200);
+        STOCK_STATUS.set(200);
+        PRODUCT_CALLS.set(0);
+        STOCK_CALLS.set(0);
+        stockLocation = "STORE-SEOUL";
     }
 
     @AfterAll
@@ -196,6 +208,57 @@ class PosSessionIntegrationTests {
         assertEquals(0, EXECUTIONS.get());
     }
 
+    // 상품을 검색할 때 고객 입력의 +와 &를 인코딩하고 매장 직원 권한을 먼저 확인한다.
+    @Test
+    void searchesWithTheCatalogScopeAndValidatesThePage() throws Exception {
+        assertError(401, "UNAUTHENTICATED", send("GET", PRODUCTS, null, null));
+        assertEquals(200, login(token(send("GET", CSRF, null, null))).statusCode());
+        assertError(400, "VALIDATION_FAILED", send("GET", PRODUCTS + "?size=0", null, null));
+        assertEquals(0, PRODUCT_CALLS.get());
+
+        var result = send("GET", PRODUCTS + "?q=A%2BB%26C&barcode=0070&page=1&size=5", null, null);
+        assertEquals(200, result.statusCode(), result.body());
+        var page = json.readTree(result.body());
+        assertEquals(1, page.path("page").asInt());
+        assertEquals("TS-NM", page.path("items").get(0).path("skus").get(0).path("skuId").asString());
+        assertEquals(1, PRODUCT_CALLS.get());
+
+        CATALOG_STATUS.set(503);
+        assertError(503, "ERP_UNAVAILABLE", send("GET", PRODUCTS, null, null));
+        LOOKUP_STATUS.set(403);
+        assertError(403, "FORBIDDEN", send("GET", PRODUCTS, null, null));
+        assertEquals(2, PRODUCT_CALLS.get());
+    }
+
+    // 요청에 다른 매장을 넣어도 세션 매장만 사용한다. ERP 응답의 매장도 대조한다.
+    @Test
+    void readsOnlyTheSessionStoreInventory() throws Exception {
+        assertEquals(200, login(token(send("GET", CSRF, null, null))).statusCode());
+        var result = send("GET", STOCK + "TS-NM?locationId=STORE-BUSAN", null, null);
+        assertEquals(200, result.statusCode(), result.body());
+        var stock = json.readTree(result.body());
+        assertEquals("STORE-SEOUL", stock.path("locationId").asString());
+        assertEquals(4, stock.path("availableQuantity").asInt());
+        assertTrue(stock.path("reservationAvailable").asBoolean());
+
+        stockLocation = "STORE-BUSAN";
+        assertError(503, "ERP_UNAVAILABLE", send("GET", STOCK + "TS-NM", null, null));
+        assertEquals(2, STOCK_CALLS.get());
+    }
+
+    // 등록된 재고가 없으면 404로, ERP 장애나 소속 조회 실패는 503으로 처리한다.
+    @Test
+    void distinguishesAnUnknownStockRowFromErpOutages() throws Exception {
+        assertEquals(200, login(token(send("GET", CSRF, null, null))).statusCode());
+        assertError(404, "NOT_FOUND", send("GET", STOCK + "TS.NM", null, null));
+        assertError(404, "NOT_FOUND", send("GET", STOCK + "UNREGISTERED", null, null));
+        STOCK_STATUS.set(503);
+        assertError(503, "ERP_UNAVAILABLE", send("GET", STOCK + "TS-NM", null, null));
+        LOOKUP_STATUS.set(503);
+        assertError(503, "ERP_UNAVAILABLE", send("GET", STOCK + "TS-NM", null, null));
+        assertEquals(2, STOCK_CALLS.get());
+    }
+
     private HttpResponse<String> login(String csrf) throws Exception {
         return send("POST", SESSIONS, csrf,
                 "{\"loginId\":\"" + LOGIN_ID + "\",\"password\":\"" + PASSWORD + "\"}");
@@ -233,13 +296,13 @@ class PosSessionIntegrationTests {
     private static HttpServer startErp() {
         try {
             var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-            server.createContext("/oauth2/token", request -> respond(request, 200, """
-                    {"access_token":"pos-fixture-token","token_type":"Bearer","expires_in":300,"scope":"pos-staff:read"}
-                    """));
+            server.createContext("/oauth2/token", PosSessionIntegrationTests::issueScopedToken);
+            server.createContext(PRODUCTS, PosSessionIntegrationTests::products);
+            server.createContext("/api/v1/inventories", PosSessionIntegrationTests::inventory);
             server.createContext("/api/v1/employees/EMP-30/pos-access", request -> {
                 LOOKUPS.incrementAndGet();
                 if (!"locationId=STORE-SEOUL".equals(request.getRequestURI().getQuery())
-                        || !"Bearer pos-fixture-token".equals(request.getRequestHeaders().getFirst("Authorization"))) {
+                        || !"Bearer pos-staff".equals(request.getRequestHeaders().getFirst("Authorization"))) {
                     respond(request, 400, "{}");
                     return;
                 }
@@ -252,6 +315,55 @@ class PosSessionIntegrationTests {
         } catch (IOException error) {
             throw new IllegalStateException("ERP 테스트 서버를 시작할 수 없습니다.", error);
         }
+    }
+
+    private static void issueScopedToken(HttpExchange request) throws IOException {
+        var form = new String(request.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+        var scope = java.net.URLDecoder.decode(form, StandardCharsets.UTF_8).split("scope=", 2)[1];
+        String token = switch (scope) {
+            case "pos-staff:read" -> "pos-staff";
+            case "catalog:read" -> "pos-products";
+            case "inventory:read" -> "pos-inventory";
+            default -> throw new IllegalArgumentException("테스트에서 정의하지 않은 권한");
+        };
+        respond(request, 200, """
+                {"access_token":"%s","token_type":"Bearer","expires_in":300,"scope":"%s"}
+                """.formatted(token, scope));
+    }
+
+    private static void products(HttpExchange request) throws IOException {
+        PRODUCT_CALLS.incrementAndGet();
+        if (!"Bearer pos-products".equals(request.getRequestHeaders().getFirst("Authorization"))) {
+            respond(request, 403, "{}");
+            return;
+        }
+        var query = request.getRequestURI().getRawQuery();
+        if (query.contains("q=") && (!query.contains("q=A%2BB%26C") || !query.contains("barcode=0070"))) {
+            respond(request, 400, "{}");
+            return;
+        }
+        respond(request, CATALOG_STATUS.get(), """
+                {"items":[{"productId":"1","name":"티셔츠","categoryId":"2","seasonId":null,
+                "skus":[{"skuId":"TS-NM","barcode":"0070","color":"네이비","size":"M","basePrice":"20000"}]}],
+                "page":1,"size":5,"hasNext":false}
+                """);
+    }
+
+    private static void inventory(HttpExchange request) throws IOException {
+        STOCK_CALLS.incrementAndGet();
+        if (!"Bearer pos-inventory".equals(request.getRequestHeaders().getFirst("Authorization"))
+                || !request.getRequestURI().getQuery().contains("locationId=STORE-SEOUL")) {
+            respond(request, 403, "{}");
+            return;
+        }
+        if (request.getRequestURI().getQuery().contains("skuId=UNREGISTERED")) {
+            respond(request, STOCK_STATUS.get(), "{\"items\":[],\"page\":0,\"size\":2,\"hasNext\":false}");
+            return;
+        }
+        respond(request, STOCK_STATUS.get(), """
+                {"items":[{"skuId":"TS-NM","locationId":"%s","availableQuantity":4,"reservationAvailable":true}],
+                "page":0,"size":2,"hasNext":false}
+                """.formatted(stockLocation));
     }
 
     private static void respond(HttpExchange request, int status, String body) throws IOException {
