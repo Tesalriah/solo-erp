@@ -39,7 +39,7 @@ public class OperationMemos {
 
     public void purgeMemos() {
         jdbc.sql("""
-                DELETE FROM idempotency_record WHERE operation IN ('RESERVATION_CREATE','RESERVATION_RELEASE','SALE_CONFIRM','SHIPMENT_CONFIRM','PURCHASE_CREATE','PURCHASE_ACTION','RECEIPT_CONFIRM','TRANSFER_REQUEST','TRANSFER_DECISION')
+                DELETE FROM idempotency_record WHERE operation IN ('RESERVATION_CREATE','RESERVATION_RELEASE','SALE_CONFIRM','SHIPMENT_CONFIRM','PURCHASE_CREATE','PURCHASE_ACTION','RECEIPT_CONFIRM','TRANSFER_REQUEST','TRANSFER_DECISION','TRANSFER_DISPATCH')
                 AND completed_at < UTC_TIMESTAMP(6) - INTERVAL 7 DAY ORDER BY completed_at LIMIT 300
                 """).update();
     }

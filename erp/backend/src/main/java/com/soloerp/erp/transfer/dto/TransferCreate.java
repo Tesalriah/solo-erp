@@ -25,7 +25,15 @@ public record TransferCreate(String transferRequestId, String sourceLocationId, 
 
     public static TransferCreate from(JsonNode body) {
         validate(body, FIELDS);
-        var values = body.get("items");
+        String source = code(body, "sourceLocationId").toUpperCase(Locale.ROOT);
+        String destination = code(body, "destinationLocationId").toUpperCase(Locale.ROOT);
+        if (source.equals(destination)) {
+            throw invalid();
+        }
+        return new TransferCreate(code(body, "transferRequestId"), source, destination, parseItems(body.get("items")));
+    }
+
+    static List<Item> parseItems(JsonNode values) {
         if (!values.isArray() || values.isEmpty() || values.size() > 100) {
             throw invalid();
         }
@@ -42,12 +50,7 @@ public record TransferCreate(String transferRequestId, String sourceLocationId, 
         }
         // 재전송 순서에 관계없이 SKU별 내용이 같으면 동일한 요청이다.
         items.sort(Comparator.comparing(Item::skuId));
-        String source = code(body, "sourceLocationId").toUpperCase(Locale.ROOT);
-        String destination = code(body, "destinationLocationId").toUpperCase(Locale.ROOT);
-        if (source.equals(destination)) {
-            throw invalid();
-        }
-        return new TransferCreate(code(body, "transferRequestId"), source, destination, List.copyOf(items));
+        return List.copyOf(items);
     }
 
     private static String code(JsonNode node, String field) {

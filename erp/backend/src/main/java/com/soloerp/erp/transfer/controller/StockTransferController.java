@@ -7,6 +7,7 @@ import com.soloerp.erp.inventory.service.StaffInventory;
 import com.soloerp.erp.transfer.dto.StockTransfer;
 import com.soloerp.erp.transfer.dto.TransferCreate;
 import com.soloerp.erp.transfer.dto.TransferDecision;
+import com.soloerp.erp.transfer.dto.TransferDispatch;
 import com.soloerp.erp.transfer.service.StockTransfers;
 import com.soloerp.erp.web.TraceIdFilter;
 
@@ -64,6 +65,19 @@ public class StockTransferController {
                                 @RequestBody JsonNode body, @AuthenticationPrincipal StaffPrincipal staff,
                                 HttpServletResponse response) {
         return transfers.decide(staff.session().employeeId(), id, key, TransferDecision.from(body),
+                response.getHeader(TraceIdFilter.TRACE_HEADER));
+    }
+
+    // 출발지의 가용재고 차감과 이동 중 수량 전환을 함께 확정한다.
+    @PostMapping(path = "/{id}/dispatches", consumes = MediaType.APPLICATION_JSON_VALUE)
+    @PreAuthorize("hasAuthority('PERMISSION_" + StaffInventory.READ_PERMISSION + "') and hasAuthority('PERMISSION_"
+            + StockTransfers.DISPATCH_PERMISSION + "')")
+    @io.swagger.v3.oas.annotations.parameters.RequestBody(required = true,
+            content = @Content(schema = @Schema(implementation = TransferDispatch.class)))
+    public StockTransfer dispatch(@PathVariable String id, @RequestHeader(name = "Idempotency-Key", required = false) String key,
+                                  @RequestBody JsonNode body, @AuthenticationPrincipal StaffPrincipal staff,
+                                  HttpServletResponse response) {
+        return transfers.dispatch(staff.session().employeeId(), id, key, TransferDispatch.from(body),
                 response.getHeader(TraceIdFilter.TRACE_HEADER));
     }
 

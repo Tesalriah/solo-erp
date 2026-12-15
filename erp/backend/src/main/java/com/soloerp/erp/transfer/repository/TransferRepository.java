@@ -16,7 +16,7 @@ import org.springframework.stereotype.Repository;
 public class TransferRepository {
     private static final String TRANSFER = """
             SELECT t.id,t.transfer_number,t.source_location_id,t.destination_location_id,
-                   s.code AS source_code,d.code AS destination_code,t.status,t.request_hash,
+                   s.code AS source_code,d.code AS destination_code,t.status,t.request_hash,t.dispatch_hash,
                    t.requested_by_employee_id,t.approved_by_employee_id
             FROM stock_transfer t
             JOIN location s ON s.id=t.source_location_id
@@ -39,7 +39,7 @@ public class TransferRepository {
     }
 
     public record Row(long id, String code, long sourceId, String sourceCode, String destinationCode,
-                      String status, String hash, long requestedBy, Long approvedBy) {
+                      String status, String hash, String dispatchHash, long requestedBy, Long approvedBy) {
         public StockTransfer response(List<Line> items) {
             return new StockTransfer(code, sourceCode, destinationCode, status, Long.toString(requestedBy),
                     approvedBy == null ? null : approvedBy.toString(), items);
@@ -112,6 +112,45 @@ public class TransferRepository {
                 .param("approved", approved).param("reason", reason).param("id", id).update();
     }
 
+    public record DispatchLine(long lineId, String sku, int requested, Long inventoryId) {
+    }
+
+    // 품목을 SKU 내부 ID 순서로 갱신해 여러 출고가 겹칠 때 잠금 역순을 줄인다.
+    public List<DispatchLine> dispatchLines(long transfer, long source, List<String> skus) {
+        return jdbc.sql("""
+                SELECT ti.id,v.sku_code,ti.requested_quantity,i.id AS inventory_id
+                FROM stock_transfer_item ti JOIN product_variant v ON v.id=ti.product_variant_id
+                LEFT JOIN inventory i ON i.product_variant_id=v.id AND i.location_id=:source
+                WHERE ti.stock_transfer_id=:transfer AND v.sku_code IN (:skus)
+                ORDER BY v.id
+                """).param("transfer", transfer).param("source", source).param("skus", skus)
+                .query((r, n) -> new DispatchLine(r.getLong("id"), r.getString("sku_code"),
+                        r.getInt("requested_quantity"), r.getObject("inventory_id", Long.class))).list();
+    }
+
+    // 예약 수량은 유지하고 같은 SQL에서 가용수량을 확인하여 출발지 정상재고만 차감한다.
+    public boolean removeAvailable(long inventoryId, int quantity) {
+        return jdbc.sql("""
+                UPDATE inventory SET on_hand_quantity=on_hand_quantity-:quantity
+                WHERE id=:id AND on_hand_quantity-reserved_quantity>=:quantity
+                """).param("id", inventoryId).param("quantity", quantity).update() == 1;
+    }
+
+    public void recordDispatch(long itemId, int quantity, long employee) {
+        jdbc.sql("UPDATE stock_transfer_item SET shipped_quantity=:quantity WHERE id=:id")
+                .param("quantity", quantity).param("id", itemId).update();
+        jdbc.sql("""
+                INSERT INTO stock_transfer_event (transfer_item_id,event_type,observed_quantity,confirmed_quantity,
+                                                  actor_employee_id,occurred_at)
+                VALUES (:item,'DISPATCH',:quantity,:quantity,:employee,UTC_TIMESTAMP(6))
+                """).param("item", itemId).param("quantity", quantity).param("employee", employee).update();
+    }
+
+    public void markDispatched(long transfer, String hash) {
+        jdbc.sql("UPDATE stock_transfer SET status='IN_TRANSIT',dispatch_hash=:hash WHERE id=:id")
+                .param("id", transfer).param("hash", hash).update();
+    }
+
     public List<TransferLine> lines(List<Long> ids) {
         if (ids.isEmpty()) {
             return List.of();
@@ -129,7 +168,7 @@ public class TransferRepository {
     private static Row row(ResultSet r, int n) throws SQLException {
         return new Row(r.getLong("id"), r.getString("transfer_number"), r.getLong("source_location_id"),
                 r.getString("source_code"), r.getString("destination_code"), r.getString("status"),
-                r.getString("request_hash"), r.getLong("requested_by_employee_id"),
+                r.getString("request_hash"), r.getString("dispatch_hash"), r.getLong("requested_by_employee_id"),
                 r.getObject("approved_by_employee_id", Long.class));
     }
 }

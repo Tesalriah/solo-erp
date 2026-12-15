@@ -1542,6 +1542,17 @@ class ErpApplicationTests {
                 WHERE v.sku_code='TR-SKU' AND l.code='TR-WH'
                 """).update();
 
+        jdbc.sql("""
+                INSERT INTO product_variant (product_id,sku_code,color,size,purchase_cost,base_price)
+                SELECT id,'TR-SKU-Z','블랙','L',300,500 FROM product WHERE name='이동 검증 상품'
+                """).update();
+        jdbc.sql("""
+                INSERT INTO inventory (product_variant_id,location_id,on_hand_quantity,reserved_quantity)
+                SELECT v.id,l.id,1,1 FROM product_variant v CROSS JOIN location l
+                WHERE v.sku_code='TR-SKU-Z' AND l.code='TR-WH'
+                """).update();
+
+
         try (var admin = new Browser(); var worker = new Browser(); var approver = new Browser();
              var receiver = new Browser(); var outsider = new Browser(); var calls = Executors.newVirtualThreadPerTaskExecutor()) {
             String adminToken = loginAdmin(admin);
@@ -1554,7 +1565,7 @@ class ErpApplicationTests {
             String workerToken = csrf(worker);
             String reviewerToken = csrf(approver);
             String route = "/api/v1/stock-transfers";
-            var items = List.of(Map.of("skuId", "TR-SKU", "quantity", 4));
+            var items = List.of(Map.of("skuId", "TR-SKU", "quantity", 4), Map.of("skuId", "TR-SKU-Z", "quantity", 2));
             var request = Map.of("transferRequestId", "TR-REQ-1", "sourceLocationId", "TR-WH",
                     "destinationLocationId", "TR-STORE", "items", items);
             String payload = json.writeValueAsString(request);
@@ -1592,6 +1603,48 @@ class ErpApplicationTests {
             assertThat(saleStock("TR-WH", "TR-SKU")).containsExactly(5, 1);
             assertThat(jdbc.sql("SELECT COUNT(*) FROM audit_log WHERE operation='TRANSFER_APPROVE' AND target_identifier=:id")
                     .param("id", code).query(Long.class).single()).isEqualTo(1L);
+
+            // 두 번째 품목의 재고가 부족하면 앞 품목과 출고 이력이 모두 롤백된다.
+            String dispatchPath = route + "/" + code + "/dispatches";
+            String dispatchBody = json.writeValueAsString(Map.of("items", items));
+            assertError(approver.send("POST", dispatchPath, reviewerToken, dispatchBody, "no-dispatch-permission"), 403, "FORBIDDEN");
+            assertError(receiver.send("POST", dispatchPath, csrf(receiver), dispatchBody, "wrong-dispatch-site"), 404, "NOT_FOUND");
+            assertError(worker.send("POST", dispatchPath, workerToken, dispatchBody, "dispatch-retry"),
+                    409, "INSUFFICIENT_STOCK");
+            assertThat(saleStock("TR-WH", "TR-SKU")).containsExactly(5, 1);
+            assertThat(readCatalog(worker, route + "/" + code).path("status").asString()).isEqualTo("APPROVED");
+            assertThat(jdbc.sql("SELECT COUNT(*) FROM inventory_history WHERE reference_id=:code")
+                    .param("code", code).query(Long.class).single()).isZero();
+
+            jdbc.sql("""
+                    UPDATE inventory i JOIN product_variant v ON v.id=i.product_variant_id
+                    JOIN location l ON l.id=i.location_id SET i.on_hand_quantity=3
+                    WHERE l.code='TR-WH' AND v.sku_code='TR-SKU-Z'
+                    """).update();
+            var a = calls.submit(() -> worker.send("POST", dispatchPath, workerToken, dispatchBody, "dispatch-retry"));
+            var b = calls.submit(() -> worker.send("POST", dispatchPath, workerToken, dispatchBody, "dispatch-parallel"));
+            var response = a.get();
+            assertThat(List.of(response.statusCode(), b.get().statusCode())).containsExactly(200, 200);
+            var departed = body(response);
+            assertThat(departed.path("status").asString()).isEqualTo("IN_TRANSIT");
+            assertThat(departed.path("items").get(0).path("inTransitQuantity").asInt()).isEqualTo(4);
+            assertThat(departed.path("items").get(1).path("inTransitQuantity").asInt()).isEqualTo(2);
+            assertThat(saleStock("TR-WH", "TR-SKU")).containsExactly(1, 1);
+            assertThat(saleStock("TR-WH", "TR-SKU-Z")).containsExactly(1, 1);
+            assertThat(jdbc.sql("SELECT COUNT(*) FROM inventory_history WHERE reference_id=:code AND event_type='TRANSFER_DISPATCH'")
+                    .param("code", code).query(Long.class).single()).isEqualTo(2L);
+            assertThat(jdbc.sql("SELECT COUNT(*) FROM inventory i JOIN location l ON l.id=i.location_id WHERE l.code='TR-STORE'")
+                    .query(Long.class).single()).isZero();
+
+            // 응답 캐시가 제거됐어도 이동 헤더의 확정 해시로 출고를 다시 반영하지 않는다.
+            jdbc.sql("DELETE FROM idempotency_record WHERE operation='TRANSFER_DISPATCH' AND source_system=:actor")
+                    .param("actor", "ERP_STAFF_" + workerId).update();
+            assertThat(worker.send("POST", dispatchPath, workerToken, dispatchBody, "dispatch-recovered").statusCode()).isEqualTo(200);
+            String differentDispatch = json.writeValueAsString(Map.of("items", List.of(Map.of("skuId", "TR-SKU", "quantity", 2))));
+            assertError(worker.send("POST", dispatchPath, workerToken, differentDispatch, "dispatch-different"),
+                    409, "IDEMPOTENCY_CONFLICT");
+            assertThat(saleStock("TR-WH", "TR-SKU")).containsExactly(1, 1);
+
 
             changed.put("transferRequestId", "TR-REQ-REJECT");
             var rejectRecord = worker.send("POST", route, workerToken, json.writeValueAsString(changed), "request-rejection");
