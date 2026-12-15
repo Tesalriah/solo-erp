@@ -1,0 +1,135 @@
+package com.soloerp.erp.transfer.repository;
+
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.util.List;
+import java.util.Optional;
+
+import com.soloerp.erp.catalog.dto.CatalogInput.Search;
+import com.soloerp.erp.transfer.dto.StockTransfer;
+import com.soloerp.erp.transfer.dto.StockTransfer.Line;
+
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.stereotype.Repository;
+
+@Repository
+public class TransferRepository {
+    private static final String TRANSFER = """
+            SELECT t.id,t.transfer_number,t.source_location_id,t.destination_location_id,
+                   s.code AS source_code,d.code AS destination_code,t.status,t.request_hash,
+                   t.requested_by_employee_id,t.approved_by_employee_id
+            FROM stock_transfer t
+            JOIN location s ON s.id=t.source_location_id
+            JOIN location d ON d.id=t.destination_location_id
+            """;
+    private static final String ASSIGNED = " (t.source_location_id=:location OR t.destination_location_id=:location)";
+    private final JdbcClient jdbc;
+
+    TransferRepository(JdbcClient jdbc) {
+        this.jdbc = jdbc;
+    }
+
+    public record Location(long id, String type) {
+    }
+
+    public record Variant(long id, String sku) {
+    }
+
+    public record TransferLine(long transferId, Line item) {
+    }
+
+    public record Row(long id, String code, long sourceId, String sourceCode, String destinationCode,
+                      String status, String hash, long requestedBy, Long approvedBy) {
+        public StockTransfer response(List<Line> items) {
+            return new StockTransfer(code, sourceCode, destinationCode, status, Long.toString(requestedBy),
+                    approvedBy == null ? null : approvedBy.toString(), items);
+        }
+    }
+
+    public Optional<Location> activeLocation(String code) {
+        return jdbc.sql("SELECT id,type FROM location WHERE code=:code AND active=true FOR SHARE")
+                .param("code", code).query((r, n) -> new Location(r.getLong("id"), r.getString("type"))).optional();
+    }
+
+    public List<Variant> activeVariants(List<String> skus) {
+        return jdbc.sql("""
+                SELECT v.id,v.sku_code FROM product_variant v JOIN product p ON p.id=v.product_id
+                WHERE v.sku_code IN (:skus) AND v.active=true AND p.active=true ORDER BY v.id FOR SHARE
+                """).param("skus", skus).query((r, n) -> new Variant(r.getLong("id"), r.getString("sku_code"))).list();
+    }
+
+    public void tryAdd(String code, long source, long destination, long employee, String request, String hash) {
+        jdbc.sql("""
+                INSERT INTO stock_transfer (transfer_number,source_location_id,destination_location_id,status,
+                                            requested_at,requested_by_employee_id,transfer_request_id,request_hash)
+                VALUES (:code,:source,:destination,'REQUESTED',UTC_TIMESTAMP(6),:employee,:request,:hash)
+                ON DUPLICATE KEY UPDATE id=id
+                """).param("code", code).param("source", source).param("destination", destination)
+                .param("employee", employee).param("request", request).param("hash", hash).update();
+    }
+
+    public void addLine(long transfer, long variant, int quantity) {
+        jdbc.sql("""
+                INSERT INTO stock_transfer_item (stock_transfer_id,product_variant_id,requested_quantity)
+                VALUES (:transfer,:variant,:quantity)
+                """).param("transfer", transfer).param("variant", variant).param("quantity", quantity).update();
+    }
+
+    public Optional<Row> byRequest(long employee, String request) {
+        return jdbc.sql(TRANSFER + " WHERE t.requested_by_employee_id=:employee AND t.transfer_request_id=:request")
+                .param("employee", employee).param("request", request).query(TransferRepository::row).optional();
+    }
+
+    public Optional<Row> detail(long location, String code) {
+        return jdbc.sql(TRANSFER + " WHERE" + ASSIGNED + " AND t.transfer_number=:code")
+                .param("location", location).param("code", code).query(TransferRepository::row).optional();
+    }
+
+    // 결정과 후속 출고가 같은 이동 헤더를 잠그도록 한다.
+    public Optional<Row> lockSource(long source, String code) {
+        return jdbc.sql(TRANSFER + " WHERE t.source_location_id=:source AND t.transfer_number=:code FOR UPDATE")
+                .param("source", source).param("code", code).query(TransferRepository::row).optional();
+    }
+
+    public List<Row> list(long location, String status, Search page) {
+        String filter = status == null ? "" : " AND t.status=:status";
+        var query = jdbc.sql(TRANSFER + " WHERE" + ASSIGNED + filter
+                        + " ORDER BY t.requested_at DESC,t.id DESC LIMIT :limit OFFSET :offset")
+                .param("location", location).param("limit", page.size() + 1).param("offset", page.offset());
+        if (status != null) {
+            query.param("status", status);
+        }
+        return query.query(TransferRepository::row).list();
+    }
+
+    public void decide(long id, boolean approved, long employee, String reason) {
+        jdbc.sql("""
+                UPDATE stock_transfer
+                SET status=:status,approved_by_employee_id=:employee,
+                    approved_at=CASE WHEN :approved THEN UTC_TIMESTAMP(6) ELSE NULL END,decision_reason=:reason
+                WHERE id=:id
+                """).param("status", approved ? "APPROVED" : "REJECTED").param("employee", approved ? employee : null)
+                .param("approved", approved).param("reason", reason).param("id", id).update();
+    }
+
+    public List<TransferLine> lines(List<Long> ids) {
+        if (ids.isEmpty()) {
+            return List.of();
+        }
+        return jdbc.sql("""
+                SELECT i.stock_transfer_id,v.sku_code,i.requested_quantity,i.shipped_quantity,i.received_quantity,
+                       i.approved_loss_quantity,i.shipped_quantity-i.received_quantity-i.approved_loss_quantity AS in_transit
+                FROM stock_transfer_item i JOIN product_variant v ON v.id=i.product_variant_id
+                WHERE i.stock_transfer_id IN (:ids) ORDER BY i.stock_transfer_id,v.sku_code
+                """).param("ids", ids).query((r, n) -> new TransferLine(r.getLong("stock_transfer_id"),
+                new Line(r.getString("sku_code"), r.getInt("requested_quantity"), r.getInt("shipped_quantity"),
+                        r.getInt("received_quantity"), r.getInt("approved_loss_quantity"), r.getInt("in_transit")))).list();
+    }
+
+    private static Row row(ResultSet r, int n) throws SQLException {
+        return new Row(r.getLong("id"), r.getString("transfer_number"), r.getLong("source_location_id"),
+                r.getString("source_code"), r.getString("destination_code"), r.getString("status"),
+                r.getString("request_hash"), r.getLong("requested_by_employee_id"),
+                r.getObject("approved_by_employee_id", Long.class));
+    }
+}

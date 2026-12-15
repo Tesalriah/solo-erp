@@ -1521,6 +1521,102 @@ class ErpApplicationTests {
                 "locationId", location, "items", items));
     }
 
+    // 출발·도착 장소의 조회 범위와 승인자 분리를 실제 요청에서 확인한다.
+    @Test
+    void requestsAndDecidesTransfersWithoutReservingStock() throws Exception {
+        jdbc.sql("""
+                INSERT INTO location (code,name,type) VALUES
+                    ('TR-WH','이동 물류센터','WAREHOUSE'),('TR-STORE','받는 매장','STORE'),('TR-OTHER','다른 매장','STORE')
+                """).update();
+        jdbc.sql("INSERT INTO category (code,name) VALUES ('TR-CAT','이동 검증 분류')").update();
+        jdbc.sql("""
+                INSERT INTO product (name,category_id) SELECT '이동 검증 상품',id FROM category WHERE code='TR-CAT'
+                """).update();
+        jdbc.sql("""
+                INSERT INTO product_variant (product_id,sku_code,color,size,purchase_cost,base_price)
+                SELECT id,'TR-SKU','블랙','M',300,500 FROM product WHERE name='이동 검증 상품'
+                """).update();
+        jdbc.sql("""
+                INSERT INTO inventory (product_variant_id,location_id,on_hand_quantity,reserved_quantity)
+                SELECT v.id,l.id,5,1 FROM product_variant v CROSS JOIN location l
+                WHERE v.sku_code='TR-SKU' AND l.code='TR-WH'
+                """).update();
+
+        try (var admin = new Browser(); var worker = new Browser(); var approver = new Browser();
+             var receiver = new Browser(); var outsider = new Browser(); var calls = Executors.newVirtualThreadPerTaskExecutor()) {
+            String adminToken = loginAdmin(admin);
+            var inventoryRole = jdbc.sql("SELECT id FROM `role` WHERE code='INVENTORY_OPERATOR'").query(Long.class).single().toString();
+            var approvalRole = jdbc.sql("SELECT id FROM `role` WHERE code='TRANSFER_APPROVER'").query(Long.class).single().toString();
+            var workerId = transferEmployee(admin, adminToken, worker, "transfer-worker", "TR-WH", List.of(inventoryRole, approvalRole));
+            var approverId = transferEmployee(admin, adminToken, approver, "transfer-reviewer", "TR-WH", List.of(approvalRole));
+            transferEmployee(admin, adminToken, receiver, "transfer-receiver", "TR-STORE", List.of(inventoryRole));
+            transferEmployee(admin, adminToken, outsider, "transfer-outsider", "TR-OTHER", List.of(approvalRole));
+            String workerToken = csrf(worker);
+            String reviewerToken = csrf(approver);
+            String route = "/api/v1/stock-transfers";
+            var items = List.of(Map.of("skuId", "TR-SKU", "quantity", 4));
+            var request = Map.of("transferRequestId", "TR-REQ-1", "sourceLocationId", "TR-WH",
+                    "destinationLocationId", "TR-STORE", "items", items);
+            String payload = json.writeValueAsString(request);
+            assertError(worker.send("POST", route, null, payload, "transfer-csrf"), 403, "CSRF_INVALID");
+            assertError(receiver.send("POST", route, csrf(receiver), payload, "wrong-source"), 403, "FORBIDDEN");
+            var created = worker.send("POST", route, workerToken, payload, "transfer-create");
+            assertThat(created.statusCode()).isEqualTo(201);
+            var record = body(created);
+            String code = record.path("transferId").asString();
+            assertThat(record.path("requestedBy").asString()).isEqualTo(workerId);
+            assertThat(body(worker.send("POST", route, workerToken, payload, "transfer-new-key"))
+                    .path("transferId").asString()).isEqualTo(code);
+            var changed = new java.util.HashMap<String, Object>(request);
+            changed.put("items", List.of(Map.of("skuId", "TR-SKU", "quantity", 2)));
+            assertError(worker.send("POST", route, workerToken, json.writeValueAsString(changed), "transfer-contradiction"),
+                    409, "IDEMPOTENCY_CONFLICT");
+            assertThat(readCatalog(receiver, route + "?locationId=TR-STORE&status=REQUESTED").path("items").size()).isEqualTo(1);
+            assertThat(readCatalog(approver, route + "/" + code).path("status").asString()).isEqualTo("REQUESTED");
+            assertError(approver.send("GET", "/api/v1/admin/inventories", null, null), 403, "FORBIDDEN");
+            assertError(outsider.send("GET", route + "/" + code, null, null), 404, "NOT_FOUND");
+
+            String action = route + "/" + code + "/decisions";
+            String approval = json.writeValueAsString(Map.of("action", "APPROVE", "reason", "이동 요청 확인"));
+            assertError(worker.send("POST", action, workerToken, approval, "self-approval"), 403, "FORBIDDEN");
+            assertError(outsider.send("POST", action, csrf(outsider), approval, "foreign-approval"), 404, "NOT_FOUND");
+            var first = calls.submit(() -> approver.send("POST", action, reviewerToken, approval, "approve-1"));
+            var second = calls.submit(() -> approver.send("POST", action, reviewerToken, approval, "approve-2"));
+            var one = first.get();
+            var two = second.get();
+            assertThat(List.of(one.statusCode(), two.statusCode())).containsExactlyInAnyOrder(200, 409);
+            var approved = body(one.statusCode() == 200 ? one : two);
+            assertThat(approved.path("approvedBy").asString()).isEqualTo(approverId);
+            assertThat(approved.path("status").asString()).isEqualTo("APPROVED");
+            assertThat(approved.path("items").get(0).path("inTransitQuantity").asInt()).isZero();
+            assertThat(saleStock("TR-WH", "TR-SKU")).containsExactly(5, 1);
+            assertThat(jdbc.sql("SELECT COUNT(*) FROM audit_log WHERE operation='TRANSFER_APPROVE' AND target_identifier=:id")
+                    .param("id", code).query(Long.class).single()).isEqualTo(1L);
+
+            changed.put("transferRequestId", "TR-REQ-REJECT");
+            var rejectRecord = worker.send("POST", route, workerToken, json.writeValueAsString(changed), "request-rejection");
+            assertThat(rejectRecord.statusCode()).isEqualTo(201);
+            String rejectedCode = body(rejectRecord).path("transferId").asString();
+            var rejected = approver.send("POST", route + "/" + rejectedCode + "/decisions", reviewerToken,
+                    json.writeValueAsString(Map.of("action", "REJECT", "reason", "매장 일정 확인")), "reject");
+            assertThat(rejected.statusCode()).isEqualTo(200);
+            assertThat(body(rejected).path("status").asString()).isEqualTo("REJECTED");
+        }
+    }
+
+    private String transferEmployee(Browser admin, String token, Browser staff, String loginId, String location, List<String> roles)
+            throws Exception {
+        var employee = created(admin, ADMIN_PATH, token, Map.of("employeeCode", loginId.toUpperCase(java.util.Locale.ROOT),
+                "name", loginId, "locationId", location));
+        String id = employee.path("id").asString();
+        String path = ADMIN_PATH + "/" + id;
+        assertThat(write(admin, "POST", path + "/account", token,
+                Map.of("loginId", loginId, "password", PASSWORD)).statusCode()).isEqualTo(201);
+        assertThat(write(admin, "PUT", path + "/roles", token, Map.of("roleIds", roles)).statusCode()).isEqualTo(200);
+        assertThat(login(staff, csrf(staff), loginId, PASSWORD).statusCode()).isEqualTo(200);
+        return id;
+    }
+
     private Map<String, ?> reserve(String request, String order, String sku, int quantity) {
         return Map.of("reservationRequestId", request, "externalTransactionId", order, "locationId", "RSV-WH",
                 "items", List.of(Map.of("skuId", sku, "quantity", quantity)));
