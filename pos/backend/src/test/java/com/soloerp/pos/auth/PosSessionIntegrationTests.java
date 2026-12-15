@@ -15,11 +15,13 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -54,6 +56,9 @@ class PosSessionIntegrationTests {
     private static final String STOCK = "/api/v1/inventories/";
     private static final AtomicInteger CATALOG_STATUS = new AtomicInteger(200);
     private static final AtomicInteger STOCK_STATUS = new AtomicInteger(200);
+    private static final AtomicInteger RESERVATION_STATUS = new AtomicInteger(201);
+    private static final AtomicInteger RESERVATION_CALLS = new AtomicInteger();
+    private static final ConcurrentHashMap<String, String> ERP_RESERVATIONS = new ConcurrentHashMap<>();
     private static final AtomicInteger PRODUCT_CALLS = new AtomicInteger();
     private static final AtomicInteger STOCK_CALLS = new AtomicInteger();
     private static volatile String stockLocation = "STORE-SEOUL";
@@ -140,6 +145,19 @@ class PosSessionIntegrationTests {
         PRODUCT_CALLS.set(0);
         STOCK_CALLS.set(0);
         stockLocation = "STORE-SEOUL";
+        RESERVATION_STATUS.set(201);
+        RESERVATION_CALLS.set(0);
+        ERP_RESERVATIONS.clear();
+    }
+
+    // 새 판매만 제거해 각 테스트가 같은 기준 판매 데이터로 시작하게 한다.
+    @AfterEach
+    void cleanCreatedSales() {
+        jdbc.sql("DELETE k FROM sale_creation_key k JOIN sales s ON s.id=k.sale_id WHERE s.external_transaction_id LIKE 'CREATE-%'")
+                .update();
+        jdbc.sql("DELETE i FROM sales_item i JOIN sales s ON s.id=i.sales_id WHERE s.external_transaction_id LIKE 'CREATE-%'")
+                .update();
+        jdbc.sql("DELETE FROM sales WHERE external_transaction_id LIKE 'CREATE-%'").update();
     }
 
     @AfterAll
@@ -335,6 +353,118 @@ class PosSessionIntegrationTests {
         assertError(503, "ERP_UNAVAILABLE", send("GET", SALES + "/60", null, null));
     }
 
+    // 같은 요청이나 다른 멱등 키를 사용한 같은 거래는 기존 판매·ERP 예약과 금액 스냅샷을 반환한다.
+    @Test
+    void createsAndReplaysASaleWithOneReservationAndPriceSnapshot() throws Exception {
+        assertEquals(200, login(token(send("GET", CSRF, null, null))).statusCode());
+        String csrf = token(send("GET", CSRF, null, null));
+        String request = saleRequest("CREATE-ONE", "SEOUL-01", "ts-nm", 2);
+        var first = createSale(csrf, "sale-key-one", request);
+        assertEquals(201, first.statusCode(), first.body());
+        var sale = json.readTree(first.body());
+        assertEquals("PENDING_PAYMENT", sale.path("status").asString());
+        assertEquals("40000", sale.path("items").get(0).path("paidAmount").asString());
+        assertEquals("1", Long.toString(jdbc.sql("SELECT COUNT(*) FROM sales WHERE external_transaction_id='CREATE-ONE'")
+                .query(Long.class).single()));
+        assertEquals(1, RESERVATION_CALLS.get());
+        assertEquals(1, ERP_RESERVATIONS.size());
+
+        var repeated = createSale(csrf, "sale-key-one", request);
+        assertEquals(201, repeated.statusCode(), repeated.body());
+        assertEquals(sale, json.readTree(repeated.body()));
+        var sameBusiness = createSale(csrf, "sale-key-alias", request);
+        assertEquals(201, sameBusiness.statusCode(), sameBusiness.body());
+        assertEquals(sale, json.readTree(sameBusiness.body()));
+        assertEquals(1, RESERVATION_CALLS.get());
+        assertEquals(1, PRODUCT_CALLS.get());
+        assertError(409, "IDEMPOTENCY_CONFLICT",
+                createSale(csrf, "sale-key-alias", saleRequest("CREATE-ONE", "SEOUL-01", "TS-NM", 3)));
+    }
+
+    // ERP가 예약 후 응답을 잃었을 때 대기 중인 판매는 숨기고 같은 예약 키로 복원한다.
+    @Test
+    void recoversFromLostErpReservationResponseUsingSameBusinessKey() throws Exception {
+        assertEquals(200, login(token(send("GET", CSRF, null, null))).statusCode());
+        String csrf = token(send("GET", CSRF, null, null));
+        String request = saleRequest("CREATE-RETRY", "SEOUL-01", "TS-NM", 1);
+
+        RESERVATION_STATUS.set(503);
+        assertError(503, "ERP_UNAVAILABLE", createSale(csrf, "sale-key-retry", request));
+        assertEquals(1, ERP_RESERVATIONS.size());
+        var pending = send("GET", SALES + "?clientSaleId=CREATE-RETRY", null, null);
+        assertEquals(200, pending.statusCode(), pending.body());
+        assertEquals(0, json.readTree(pending.body()).path("items").size());
+
+        RESERVATION_STATUS.set(201);
+        var recovered = createSale(csrf, "sale-key-retry", request);
+        assertEquals(201, recovered.statusCode(), recovered.body());
+        assertEquals(2, RESERVATION_CALLS.get());
+        assertEquals(1, ERP_RESERVATIONS.size());
+        assertEquals(1, PRODUCT_CALLS.get());
+        assertEquals(1L, jdbc.sql("""
+                SELECT COUNT(*) FROM sales WHERE external_transaction_id='CREATE-RETRY' AND erp_reservation_id IS NOT NULL
+                """).query(Long.class).single());
+    }
+
+    // 다른 매장 단말과 CSRF 누락을 거절하고, 재고가 부족한 건은 결제 대기 목록에 표시하지 않는다.
+    @Test
+    void rejectsUnauthorizedTerminalAndUnreservableStock() throws Exception {
+        assertEquals(200, login(token(send("GET", CSRF, null, null))).statusCode());
+        String csrf = token(send("GET", CSRF, null, null));
+        var request = saleRequest("CREATE-FAIL", "SEOUL-01", "TS-NM", 1);
+        assertError(403, "CSRF_INVALID", createSale(null, "fail-key", request));
+        assertError(400, "VALIDATION_FAILED", createSale(csrf, null, request));
+        assertError(403, "FORBIDDEN",
+                createSale(csrf, "fail-key", saleRequest("CREATE-FAIL", "BUSAN-01", "TS-NM", 1)));
+        assertEquals(0, RESERVATION_CALLS.get());
+        assertEquals(0, PRODUCT_CALLS.get());
+
+        RESERVATION_STATUS.set(409);
+        assertError(409, "RESERVATION_REJECTED", createSale(csrf, "fail-key", request));
+        assertEquals(0, ERP_RESERVATIONS.size());
+        var pending = send("GET", SALES + "?clientSaleId=CREATE-FAIL", null, null);
+        assertEquals(0, json.readTree(pending.body()).path("items").size());
+    }
+
+    // 같은 거래의 동시 생성 요청은 결과가 같고 로컬 판매와 ERP 예약을 각각 한 번만 남긴다.
+    @Test
+    void concurrentSaleCreationDoesNotDuplicateTheLocalSaleOrErpReservation() throws Exception {
+        assertEquals(200, login(token(send("GET", CSRF, null, null))).statusCode());
+        String csrf = token(send("GET", CSRF, null, null));
+        String data = saleRequest("CREATE-CONCURRENT", "SEOUL-01", "TS-NM", 1);
+        try (var workers = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+            var first = workers.submit(() -> createSale(csrf, "parallel-sale", data));
+            var second = workers.submit(() -> createSale(csrf, "parallel-sale", data));
+            var a = first.get();
+            var b = second.get();
+            assertEquals(201, a.statusCode(), a.body());
+            assertEquals(201, b.statusCode(), b.body());
+            assertEquals(json.readTree(a.body()), json.readTree(b.body()));
+        }
+        assertEquals(1L, jdbc.sql("SELECT COUNT(*) FROM sales WHERE external_transaction_id='CREATE-CONCURRENT'")
+                .query(Long.class).single());
+        assertEquals(1, ERP_RESERVATIONS.size());
+    }
+
+    private static String saleRequest(String transaction, String terminal, String sku, int quantity) {
+        return """
+                {"clientSaleId":"%s","terminalId":"%s","items":[{"skuId":"%s","quantity":%d}]}
+                """.formatted(transaction, terminal, sku, quantity);
+    }
+
+    private HttpResponse<String> createSale(String csrf, String key, String body) throws Exception {
+        var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + SALES))
+                .header("Content-Type", "application/json");
+        if (csrf != null) {
+            request.header("X-CSRF-Token", csrf);
+        }
+        if (key != null) {
+            request.header("Idempotency-Key", key);
+        }
+        return browser.send(request.POST(HttpRequest.BodyPublishers.ofString(body)).build(),
+                HttpResponse.BodyHandlers.ofString());
+    }
+
     private HttpResponse<String> login(String csrf) throws Exception {
         return send("POST", SESSIONS, csrf,
                 "{\"loginId\":\"" + LOGIN_ID + "\",\"password\":\"" + PASSWORD + "\"}");
@@ -374,6 +504,7 @@ class PosSessionIntegrationTests {
             var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
             server.createContext("/oauth2/token", PosSessionIntegrationTests::issueScopedToken);
             server.createContext(PRODUCTS, PosSessionIntegrationTests::products);
+            server.createContext("/api/v1/inventory-reservations", PosSessionIntegrationTests::reserve);
             server.createContext("/api/v1/inventories", PosSessionIntegrationTests::inventory);
             server.createContext("/api/v1/employees/EMP-30/pos-access", request -> {
                 LOOKUPS.incrementAndGet();
@@ -400,6 +531,7 @@ class PosSessionIntegrationTests {
             case "pos-staff:read" -> "pos-staff";
             case "catalog:read" -> "pos-products";
             case "inventory:read" -> "pos-inventory";
+            case "reservations:write" -> "pos-reservation";
             default -> throw new IllegalArgumentException("테스트에서 정의하지 않은 권한");
         };
         respond(request, 200, """
@@ -414,7 +546,8 @@ class PosSessionIntegrationTests {
             return;
         }
         var query = request.getRequestURI().getRawQuery();
-        if (query.contains("q=") && (!query.contains("q=A%2BB%26C") || !query.contains("barcode=0070"))) {
+        if (query.contains("q=") && !query.contains("q=TS-NM")
+                && (!query.contains("q=A%2BB%26C") || !query.contains("barcode=0070"))) {
             respond(request, 400, "{}");
             return;
         }
@@ -423,6 +556,31 @@ class PosSessionIntegrationTests {
                 "skus":[{"skuId":"TS-NM","barcode":"0070","color":"네이비","size":"M","basePrice":"20000"}]}],
                 "page":1,"size":5,"hasNext":false}
                 """);
+    }
+
+    private static void reserve(HttpExchange request) throws IOException {
+        RESERVATION_CALLS.incrementAndGet();
+        var body = new tools.jackson.databind.json.JsonMapper().readTree(request.getRequestBody());
+        String key = request.getRequestHeaders().getFirst("Idempotency-Key");
+        if (!"Bearer pos-reservation".equals(request.getRequestHeaders().getFirst("Authorization"))
+                || key == null || !key.equals(body.path("reservationRequestId").asString())
+                || !"STORE-SEOUL".equals(body.path("locationId").asString())) {
+            respond(request, 403, "{}");
+            return;
+        }
+        if (RESERVATION_STATUS.get() == 409) {
+            respond(request, 409, "{\"code\":\"INSUFFICIENT_STOCK\"}");
+            return;
+        }
+        String reservationId = ERP_RESERVATIONS.computeIfAbsent(key, ignored -> "RSV-" + key);
+        if (RESERVATION_STATUS.get() == 503) {
+            respond(request, 503, "{}");
+            return;
+        }
+        respond(request, 201, """
+                {"reservationId":"%s","reservationRequestId":"%s","externalTransactionId":"%s",
+                 "locationId":"STORE-SEOUL","status":"ACTIVE","items":%s}
+                """.formatted(reservationId, key, body.path("externalTransactionId").asString(), body.path("items")));
     }
 
     private static void inventory(HttpExchange request) throws IOException {
