@@ -1934,6 +1934,65 @@ class ErpApplicationTests {
     }
 
 
+    // POS 토큰이 현재 배정된 활성 매장의 재직 정보만 읽는지 확인한다.
+    @Test
+    void verifiesCurrentPosEmployeeMembershipWithoutUsingAnErpLoginAccount() throws Exception {
+        jdbc.sql("""
+                INSERT INTO location (code,name,type) VALUES
+                    ('POS-CHECK-A','POS 인증 매장 A','STORE'),('POS-CHECK-B','POS 인증 매장 B','STORE'),
+                    ('POS-CHECK-WH','POS 인증 물류센터','WAREHOUSE')
+                """).update();
+        jdbc.sql("""
+                INSERT INTO employee (code,name,employment_status,location_id)
+                SELECT 'POS-CHECK-STAFF','POS 직원','ACTIVE',id FROM location WHERE code='POS-CHECK-A'
+                """).update();
+
+        var branches = List.of("POS-CHECK-A", "POS-CHECK-B", "POS-CHECK-WH");
+        var pos = serviceJwtTokens.issue("pos-membership", List.of("pos-staff:read"), branches, "POS");
+        var wrongScope = serviceJwtTokens.issue("pos-no-staff-read", List.of("inventory:read"), branches, "POS");
+        var remoteStore = serviceJwtTokens.issue("pos-remote", List.of("pos-staff:read"), List.of("POS-CHECK-B"), "POS");
+        var shop = serviceJwtTokens.issue("shop-staff-test", List.of("pos-staff:read"), branches, "SHOP");
+        String route = "/api/v1/employees/POS-CHECK-STAFF/pos-access";
+        String inA = route + "?locationId=POS-CHECK-A";
+        String inB = route + "?locationId=POS-CHECK-B";
+
+        try (var client = HttpClient.newHttpClient(); var staff = new Browser()) {
+            loginAdmin(staff);
+            assertError(staff.send("GET", inA, null, null), 401, "UNAUTHENTICATED");
+            assertError(channelGet(client, inA, wrongScope), 403, "FORBIDDEN");
+            assertError(channelGet(client, inA, shop), 403, "FORBIDDEN");
+            assertError(channelGet(client, inA, remoteStore), 403, "FORBIDDEN");
+            assertError(channelGet(client, route, pos), 400, "VALIDATION_FAILED");
+            var membership = channelGet(client, inA, pos);
+            assertThat(membership.statusCode()).isEqualTo(200);
+            var output = body(membership);
+            assertThat(output.size()).isEqualTo(3);
+            assertThat(output.path("employeeCode").asString()).isEqualTo("POS-CHECK-STAFF");
+            assertThat(output.path("employmentStatus").asString()).isEqualTo("ACTIVE");
+            assertThat(output.path("locationId").asString()).isEqualTo("POS-CHECK-A");
+            assertError(channelGet(client, inB, pos), 404, "NOT_FOUND");
+
+            // 토큰을 그대로 사용해도 매장 이동, 퇴사, 장소 비활성화가 즉시 적용된다.
+            jdbc.sql("""
+                    UPDATE employee SET location_id=(SELECT id FROM location WHERE code='POS-CHECK-B')
+                    WHERE code='POS-CHECK-STAFF'
+                    """).update();
+            assertError(channelGet(client, inA, pos), 404, "NOT_FOUND");
+            assertThat(channelGet(client, inB, pos).statusCode()).isEqualTo(200);
+            jdbc.sql("UPDATE employee SET employment_status='INACTIVE' WHERE code='POS-CHECK-STAFF'").update();
+            assertError(channelGet(client, inB, pos), 403, "FORBIDDEN");
+            jdbc.sql("UPDATE employee SET employment_status='ACTIVE' WHERE code='POS-CHECK-STAFF'").update();
+            jdbc.sql("UPDATE location SET active=false WHERE code='POS-CHECK-B'").update();
+            assertError(channelGet(client, inB, pos), 404, "NOT_FOUND");
+            jdbc.sql("""
+                    UPDATE employee SET location_id=(SELECT id FROM location WHERE code='POS-CHECK-WH')
+                    WHERE code='POS-CHECK-STAFF'
+                    """).update();
+            assertError(channelGet(client, route + "?locationId=POS-CHECK-WH", pos), 404, "NOT_FOUND");
+        }
+    }
+
+
     private Map<String, ?> reserve(String request, String order, String sku, int quantity) {
         return Map.of("reservationRequestId", request, "externalTransactionId", order, "locationId", "RSV-WH",
                 "items", List.of(Map.of("skuId", sku, "quantity", quantity)));

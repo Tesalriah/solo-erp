@@ -15,12 +15,13 @@ import org.springframework.security.web.context.NullSecurityContextRepository;
 
 @Configuration
 public class ChannelApiSecurity {
+    private static final String POS_ACCESS = "/api/v1/employees/*/pos-access";
     @Bean
     @Order(2)
     SecurityFilterChain channelEndpoints(HttpSecurity http, ServiceJwtTokens tokens, ApiErrors errors) throws Exception {
         // 채널 전용 경로에만 Bearer 인증을 적용하고 직원 세션을 읽거나 저장하지 않는다.
         return http.securityMatcher("/api/v1/inventories", "/api/v1/inventory-reservations",
-                "/api/v1/inventory-reservations/*", "/api/v1/sales", "/api/v1/sales/*")
+                "/api/v1/inventory-reservations/*", "/api/v1/sales", "/api/v1/sales/*", POS_ACCESS)
                 .securityContext(config -> config.securityContextRepository(new NullSecurityContextRepository()))
                 .sessionManagement(config -> config.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
                 .csrf(AbstractHttpConfigurer::disable)
@@ -35,7 +36,7 @@ public class ChannelApiSecurity {
                         }).accessDeniedHandler(errors))
                 .authorizeHttpRequests(auth -> auth
                         .requestMatchers(HttpMethod.GET, "/api/v1/inventories", "/api/v1/inventory-reservations",
-                                "/api/v1/inventory-reservations/*", "/api/v1/sales", "/api/v1/sales/*").authenticated()
+                                "/api/v1/inventory-reservations/*", "/api/v1/sales", "/api/v1/sales/*", POS_ACCESS).authenticated()
                         .requestMatchers(HttpMethod.POST, "/api/v1/inventory-reservations", "/api/v1/sales").authenticated()
                         .requestMatchers(HttpMethod.DELETE, "/api/v1/inventory-reservations/*").authenticated()
                         .anyRequest().denyAll())

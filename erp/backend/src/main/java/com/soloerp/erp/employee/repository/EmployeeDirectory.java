@@ -3,6 +3,7 @@ package com.soloerp.erp.employee.repository;
 import java.util.List;
 import java.util.Optional;
 
+import com.soloerp.erp.employee.dto.PosAccess;
 import com.soloerp.erp.employee.entity.Employee;
 import com.soloerp.erp.employee.entity.EmployeeLoginAccount;
 
@@ -60,6 +61,17 @@ public class EmployeeDirectory {
                 WHERE e.id = :employeeId AND e.employment_status = 'ACTIVE' AND a.active = true
                     AND r.code = :roleCode
                 """).param("employeeId", employeeId).param("roleCode", roleCode).query(Long.class).single() > 0;
+    }
+
+    // 타 매장 직원이나 비활성 장소의 기록은 조회 범위에 포함하지 않는다.
+    public Optional<PosAccess> posMembership(String employeeCode, String locationCode) {
+        return jdbc.sql("""
+                SELECT e.code,e.employment_status,l.code AS store_code
+                FROM employee e JOIN location l ON l.id=e.location_id
+                WHERE e.code=:employee AND l.code=:location AND l.type='STORE' AND l.active=true
+                """).param("employee", employeeCode).param("location", locationCode)
+                .query((r, n) -> new PosAccess(r.getString("code"), r.getString("employment_status"),
+                        r.getString("store_code"))).optional();
     }
 
     public boolean hasEmployeeCode(String code) {
