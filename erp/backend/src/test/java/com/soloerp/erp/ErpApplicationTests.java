@@ -1554,13 +1554,17 @@ class ErpApplicationTests {
 
 
         try (var admin = new Browser(); var worker = new Browser(); var approver = new Browser();
-             var receiver = new Browser(); var outsider = new Browser(); var calls = Executors.newVirtualThreadPerTaskExecutor()) {
+             var receiver = new Browser(); var outsider = new Browser(); var destinationReviewer = new Browser();
+             var calls = Executors.newVirtualThreadPerTaskExecutor()) {
             String adminToken = loginAdmin(admin);
             var inventoryRole = jdbc.sql("SELECT id FROM `role` WHERE code='INVENTORY_OPERATOR'").query(Long.class).single().toString();
             var approvalRole = jdbc.sql("SELECT id FROM `role` WHERE code='TRANSFER_APPROVER'").query(Long.class).single().toString();
             var workerId = transferEmployee(admin, adminToken, worker, "transfer-worker", "TR-WH", List.of(inventoryRole, approvalRole));
             var approverId = transferEmployee(admin, adminToken, approver, "transfer-reviewer", "TR-WH", List.of(approvalRole));
-            transferEmployee(admin, adminToken, receiver, "transfer-receiver", "TR-STORE", List.of(inventoryRole));
+            transferEmployee(admin, adminToken, receiver, "transfer-receiver", "TR-STORE", List.of(inventoryRole, approvalRole));
+            String destinationApproverId = transferEmployee(admin, adminToken, destinationReviewer,
+                    "transfer-dest-reviewer", "TR-STORE", List.of(approvalRole));
+            String destinationToken = csrf(destinationReviewer);
             transferEmployee(admin, adminToken, outsider, "transfer-outsider", "TR-OTHER", List.of(approvalRole));
             String workerToken = csrf(worker);
             String reviewerToken = csrf(approver);
@@ -1692,6 +1696,60 @@ class ErpApplicationTests {
                     JOIN stock_transfer_item ti ON ti.id=e.transfer_item_id JOIN stock_transfer t ON t.id=ti.stock_transfer_id
                     WHERE t.transfer_number=:code AND e.event_type='ARRIVAL'
                     """).param("code", excessCode).query(Integer.class).single()).isEqualTo(1);
+
+
+            // 초과분은 현재 도착지의 다른 승인자가 결정하고 승인 수량만 재고에 증가한다.
+            String exceptionsRoute = excessPath + "/exceptions";
+            var exception = Map.of("exceptionRequestId", "TR-EX-1", "skuId", "TR-SKU", "type", "EXCESS_ADJUSTMENT",
+                    "quantity", 1, "reason", "이동 초과분 확인");
+            String exceptionJson = json.writeValueAsString(exception);
+            var exceptionResult = receiver.send("POST", exceptionsRoute, receivingToken, exceptionJson, "excess-request");
+            assertThat(exceptionResult.statusCode()).isEqualTo(201);
+            String exceptionId = body(exceptionResult).path("exceptionId").asString();
+            assertThat(readCatalog(worker, exceptionsRoute).path("items").size()).isEqualTo(1);
+            assertThat(body(receiver.send("POST", exceptionsRoute, receivingToken, exceptionJson, "excess-retry"))
+                    .path("exceptionId").asString()).isEqualTo(exceptionId);
+            String exceptionDecision = exceptionsRoute + "/" + exceptionId + "/decisions";
+            assertError(receiver.send("POST", exceptionDecision, receivingToken, approval, "self-excess"), 403, "FORBIDDEN");
+            assertError(approver.send("POST", exceptionDecision, reviewerToken, approval, "source-excess"), 404, "NOT_FOUND");
+            var approvedExtra = destinationReviewer.send("POST", exceptionDecision, destinationToken, approval, "excess-approve");
+            assertThat(approvedExtra.statusCode()).isEqualTo(200);
+            assertThat(body(approvedExtra).path("approvedBy").asString()).isEqualTo(destinationApproverId);
+            assertThat(destinationReviewer.send("POST", exceptionDecision, destinationToken, approval, "excess-approve-again")
+                    .statusCode()).isEqualTo(200);
+            assertThat(readCatalog(receiver, excessPath).path("status").asString()).isEqualTo("COMPLETED");
+            assertThat(saleStock("TR-STORE", "TR-SKU")).containsExactly(7, 0);
+            assertThat(readCatalog(receiver, excessPath).path("items").get(0).path("receivedQuantity").asInt()).isEqualTo(2);
+
+            jdbc.sql("""
+                    UPDATE inventory i JOIN product_variant v ON v.id=i.product_variant_id
+                    JOIN location l ON l.id=i.location_id SET i.on_hand_quantity=3
+                    WHERE l.code='TR-WH' AND v.sku_code='TR-SKU'
+                    """).update();
+            changed.put("transferRequestId", "TR-REQ-LOSS");
+            var lossRequest = worker.send("POST", route, workerToken, json.writeValueAsString(changed), "request-loss");
+            assertThat(lossRequest.statusCode()).isEqualTo(201);
+            String lossPath = route + "/" + body(lossRequest).path("transferId").asString();
+            assertThat(approver.send("POST", lossPath + "/decisions", reviewerToken, approval, "approve-loss-move").statusCode())
+                    .isEqualTo(200);
+            assertThat(worker.send("POST", lossPath + "/dispatches", workerToken, dispatchExcess, "dispatch-loss").statusCode())
+                    .isEqualTo(200);
+            var loss = Map.of("exceptionRequestId", "TR-LOSS1", "skuId", "TR-SKU", "type", "TRANSIT_LOSS",
+                    "quantity", 2, "reason", "도착 중 분실");
+            var openLoss = receiver.send("POST", lossPath + "/exceptions", receivingToken, json.writeValueAsString(loss), "loss-request");
+            assertThat(openLoss.statusCode()).isEqualTo(201);
+            var duplicateLoss = new java.util.HashMap<String, Object>(loss);
+            duplicateLoss.put("exceptionRequestId", "TR-LOSS2");
+            var otherLoss = receiver.send("POST", lossPath + "/exceptions", receivingToken, json.writeValueAsString(duplicateLoss), "loss-pending");
+            assertThat(otherLoss.statusCode()).isEqualTo(201);
+            String lossDecision = lossPath + "/exceptions/" + body(openLoss).path("exceptionId").asString() + "/decisions";
+            assertThat(destinationReviewer.send("POST", lossDecision, destinationToken, approval, "loss-approve").statusCode()).isEqualTo(200);
+            String staleDecision = lossPath + "/exceptions/" + body(otherLoss).path("exceptionId").asString() + "/decisions";
+            assertError(destinationReviewer.send("POST", staleDecision, destinationToken, approval, "stale-loss"), 409, "STATE_CONFLICT");
+            var lossTransfer = readCatalog(receiver, lossPath);
+            assertThat(lossTransfer.path("status").asString()).isEqualTo("COMPLETED");
+            assertThat(lossTransfer.path("items").get(0).path("approvedLossQuantity").asInt()).isEqualTo(2);
+            assertThat(saleStock("TR-STORE", "TR-SKU")).containsExactly(7, 0);
 
 
             changed.put("transferRequestId", "TR-REQ-REJECT");

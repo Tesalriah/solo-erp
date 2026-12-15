@@ -203,9 +203,13 @@ public class TransferRepository {
     public void refreshArrivalStatus(long transfer) {
         jdbc.sql("""
                 UPDATE stock_transfer t SET t.status=CASE
-                    WHEN EXISTS (SELECT 1 FROM stock_transfer_event e JOIN stock_transfer_item i ON i.id=e.transfer_item_id
-                                 WHERE i.stock_transfer_id=t.id AND e.event_type='ARRIVAL'
-                                   AND e.observed_quantity>e.confirmed_quantity) THEN 'EXCEPTION'
+                    WHEN EXISTS (
+                        SELECT 1 FROM stock_transfer_item i WHERE i.stock_transfer_id=t.id
+                        AND COALESCE((SELECT SUM(e.observed_quantity-e.confirmed_quantity) FROM stock_transfer_event e
+                                      WHERE e.transfer_item_id=i.id AND e.event_type='ARRIVAL'),0)
+                          > COALESCE((SELECT SUM(x.quantity) FROM stock_transfer_exception x WHERE x.transfer_item_id=i.id
+                                        AND x.exception_type='EXCESS_ADJUSTMENT' AND x.status='APPROVED'),0)
+                    ) THEN 'EXCEPTION'
                     WHEN EXISTS (SELECT 1 FROM stock_transfer_item i WHERE i.stock_transfer_id=t.id
                                    AND i.shipped_quantity>i.received_quantity+i.approved_loss_quantity) THEN 'IN_TRANSIT'
                     ELSE 'COMPLETED' END
