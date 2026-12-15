@@ -2079,6 +2079,73 @@ class ErpApplicationTests {
         }
     }
 
+    // 채널 목록의 페이지·바코드·활성 상태와 상세 응답의 공개 필드를 확인한다.
+    @Test
+    void exposesOnlyActiveProductsAndPublicSkuFieldsToSalesChannels() throws Exception {
+        jdbc.sql("INSERT INTO category (code,name) VALUES ('CHANNEL-PRODUCTS','채널 상품 검증 분류')").update();
+        long category = jdbc.sql("SELECT id FROM category WHERE code = 'CHANNEL-PRODUCTS'").query(Long.class).single();
+        jdbc.sql("""
+                INSERT INTO product (name,category_id,active) VALUES
+                    ('VT 상품 A',:category,TRUE), ('VT 상품 B',:category,TRUE),
+                    ('VT 상품 C',:category,FALSE), ('VT 상품 D',:category,TRUE)
+                """).param("category", category).update();
+        jdbc.sql("""
+                INSERT INTO product_variant (product_id,sku_code,barcode,color,size,purchase_cost,base_price,active)
+                SELECT p.id,v.code,v.barcode,'네이비','M',1100,22000,v.active
+                FROM product p JOIN (
+                    SELECT 'VT 상품 A' AS name,'VT-NM' AS code,'00700001' AS barcode,TRUE AS active
+                    UNION ALL SELECT 'VT 상품 A','VT-NL','00700002',TRUE
+                    UNION ALL SELECT 'VT 상품 A','VT-OLD','00700003',FALSE
+                    UNION ALL SELECT 'VT 상품 B','VT-BM','00700004',TRUE
+                    UNION ALL SELECT 'VT 상품 C','VT-CM','00700005',TRUE
+                    UNION ALL SELECT 'VT 상품 D','VT-DM','00700006',FALSE
+                ) v ON v.name = p.name WHERE p.category_id = :category
+                """).param("category", category).update();
+        String route = "/api/v1/products";
+        String categoryQuery = route + "?categoryId=" + category;
+        var pos = serviceJwtTokens.issue("pos-catalog", List.of("catalog:read"), List.of("HQ"), "POS");
+        var shop = serviceJwtTokens.issue("shop-catalog", List.of("catalog:read"), List.of("HQ"), "SHOP");
+        var noScope = serviceJwtTokens.issue("pos-stock-only", List.of("inventory:read"), List.of("HQ"), "POS");
+        var noChannel = serviceJwtTokens.issue("catalog-no-channel", List.of("catalog:read"), List.of("HQ"));
+        try (var http = HttpClient.newHttpClient(); var staff = new Browser()) {
+            var first = channelGet(http, categoryQuery + "&size=1", pos);
+            assertThat(first.statusCode()).isEqualTo(200);
+            assertThat(body(first).path("hasNext").asBoolean()).isTrue();
+            var product = body(first).path("items").get(0);
+            assertThat(product.path("name").asString()).isEqualTo("VT 상품 A");
+            assertThat(product.path("skus").size()).isEqualTo(2);
+            var sku = product.path("skus").get(0);
+            assertThat(sku.path("skuId").asString()).isEqualTo("VT-NM");
+            assertThat(sku.path("basePrice").asString()).isEqualTo("22000");
+            assertThat(sku.has("purchaseCost")).isFalse();
+            assertThat(sku.has("active")).isFalse();
+            assertThat(product.has("active")).isFalse();
+            assertThat(product.path("seasonId").isNull()).isTrue();
+            var second = body(channelGet(http, categoryQuery + "&size=1&page=1", shop));
+            assertThat(second.path("items").get(0).path("name").asString()).isEqualTo("VT 상품 B");
+            assertThat(second.path("hasNext").asBoolean()).isFalse();
+            assertThat(body(channelGet(http, categoryQuery + "&q=VT-N", pos)).path("items").size()).isEqualTo(1);
+            assertThat(body(channelGet(http, route + "?barcode=00700001", shop)).path("items").get(0)).isEqualTo(product);
+            for (String query : List.of("barcode=700001", "barcode=00700003", "q=VT-OLD", "q=%25")) {
+                assertThat(body(channelGet(http, route + "?" + query, pos)).path("items").size()).isZero();
+            }
+
+            String detail = route + "/" + product.path("productId").asString();
+            assertThat(body(channelGet(http, detail, shop))).isEqualTo(product);
+            for (String name : List.of("VT 상품 C", "VT 상품 D")) {
+                long unavailable = jdbc.sql("SELECT id FROM product WHERE category_id=:category AND name=:name")
+                        .param("category", category).param("name", name).query(Long.class).single();
+                assertError(channelGet(http, route + "/" + unavailable, pos), 404, "NOT_FOUND");
+            }
+            assertError(channelGet(http, route + "?size=101", shop), 400, "VALIDATION_FAILED");
+            assertError(channelGet(http, detail, noScope), 403, "FORBIDDEN");
+            assertError(channelGet(http, detail, noChannel), 403, "FORBIDDEN");
+            assertError(channelGet(http, detail, "invalid-token"), 401, "UNAUTHENTICATED");
+            loginAdmin(staff);
+            assertError(staff.send("GET", detail, null, null), 401, "UNAUTHENTICATED");
+        }
+    }
+
     private HttpResponse<String> channelGet(HttpClient client, String path, String token) throws Exception {
         return client.send(HttpRequest.newBuilder(uri(path)).header("Authorization", "Bearer " + token).GET().build(),
                 HttpResponse.BodyHandlers.ofString());

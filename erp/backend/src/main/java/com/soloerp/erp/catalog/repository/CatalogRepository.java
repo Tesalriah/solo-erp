@@ -88,12 +88,35 @@ public class CatalogRepository {
 
     // SKU 검색은 EXISTS로 처리해 SKU가 여러 개 일치해도 상품 행과 페이지 크기가 늘어나지 않는다.
     public List<Product> products(ProductSearch input) {
+        return products(input, false, null);
+    }
+
+    // 채널 검색은 활성 상품과 활성 SKU를 대상으로 하며 바코드는 완전 일치로 찾는다.
+    public List<Product> channelProducts(Search search, Long categoryId, String barcode) {
+        return products(new ProductSearch(search, categoryId, null, true), true, barcode);
+    }
+
+    private List<Product> products(ProductSearch input, boolean channel, String barcode) {
         var search = input.search();
         var sql = new StringBuilder("SELECT p.* FROM product p WHERE 1 = 1");
+        if (channel) {
+            sql.append("""
+                     AND EXISTS (SELECT 1 FROM product_variant v WHERE v.product_id = p.id AND v.active = TRUE
+                    """);
+            if (barcode != null) {
+                sql.append(" AND v.barcode = :barcode");
+            }
+            sql.append(")");
+        }
         if (search.q() != null) {
             sql.append("""
                      AND (LOWER(p.name) LIKE :term ESCAPE '!' OR EXISTS (
                         SELECT 1 FROM product_variant v WHERE v.product_id = p.id
+                    """);
+            if (channel) {
+                sql.append(" AND v.active = TRUE");
+            }
+            sql.append("""
                             AND (LOWER(v.sku_code) LIKE :term ESCAPE '!' OR LOWER(v.barcode) LIKE :term ESCAPE '!')
                     ))
                     """);
@@ -109,6 +132,9 @@ public class CatalogRepository {
         }
         sql.append(" ORDER BY p.name, p.id LIMIT :limit OFFSET :offset");
         var query = entities.createNativeQuery(sql.toString(), Product.class);
+        if (barcode != null) {
+            query.setParameter("barcode", barcode);
+        }
         if (search.q() != null) {
             query.setParameter("term", search.likePattern());
         }
