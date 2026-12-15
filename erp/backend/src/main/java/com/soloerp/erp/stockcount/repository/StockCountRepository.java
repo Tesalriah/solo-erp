@@ -18,7 +18,7 @@ import org.springframework.stereotype.Repository;
 public class StockCountRepository {
     private static final String CODE = "COALESCE(c.count_code,CONCAT('CNT-',c.id))";
     private static final String COUNT = """
-            SELECT c.id,%s AS count_code,c.request_hash,l.code AS location_code,c.status,c.recorded_at,
+            SELECT c.id,%s AS count_code,c.request_hash,c.decision_hash,l.code AS location_code,c.status,c.recorded_at,
                    c.requested_by_employee_id,c.approved_by_employee_id
             FROM stock_count c JOIN location l ON l.id=c.location_id
             """.formatted(CODE);
@@ -28,7 +28,7 @@ public class StockCountRepository {
         this.jdbc = jdbc;
     }
 
-    public record Row(long id, String code, String hash, String location, String status,
+    public record Row(long id, String code, String hash, String decisionHash, String location, String status,
                       Instant at, long requester, Long approver) {
         public StockCount response(List<StockCount.Line> items) {
             return new StockCount(code, location, status, Long.toString(requester),
@@ -113,14 +113,60 @@ public class StockCountRepository {
         jdbc.sql("UPDATE stock_count SET status='ON_HOLD' WHERE id=:id").param("id", count).update();
     }
 
+    public record AdjustmentLine(long id, long inventoryId, int counted, int book) {
+    }
+
+    // 실사 상태를 잠그되 같은 장소의 다른 실사까지 잠그지 않는다.
+    public Optional<Row> lock(long location, String code) {
+        return jdbc.sql(COUNT + " WHERE c.location_id=:location AND " + CODE + "=:code FOR UPDATE OF c")
+                .param("location", location).param("code", code).query(StockCountRepository::row).optional();
+    }
+
+    public List<AdjustmentLine> adjustmentLines(long count) {
+        return jdbc.sql("""
+                SELECT ci.id,ci.inventory_id,ci.counted_quantity,ci.book_quantity FROM stock_count_item ci
+                JOIN inventory i ON i.id=ci.inventory_id WHERE ci.stock_count_id=:count
+                ORDER BY i.product_variant_id,i.location_id
+                """).param("count", count).query((r, n) -> new AdjustmentLine(r.getLong("id"), r.getLong("inventory_id"),
+                r.getInt("counted_quantity"), r.getInt("book_quantity"))).list();
+    }
+
+    public boolean latest(AdjustmentLine line) {
+        return jdbc.sql("SELECT MAX(id) FROM stock_count_item WHERE inventory_id=:inventory")
+                .param("inventory", line.inventoryId()).query(Long.class).single() == line.id();
+    }
+
+    public void recordConflict(AdjustmentLine line) {
+        jdbc.sql("""
+                UPDATE stock_count_item SET hold_reason='조정 후 정상 수량이 현재 예약 수량보다 적습니다.' WHERE id=:line
+                """).param("line", line.id()).update();
+    }
+
+    // 현재 장부에 실사 차이를 반영하고 같은 재고 행의 신규 예약 보류를 해제한다.
+    public void adjust(AdjustmentLine line, int quantity, int delta) {
+        jdbc.sql("UPDATE inventory SET on_hand_quantity=:quantity,reservation_on_hold=false WHERE id=:id")
+                .param("quantity", quantity).param("id", line.inventoryId()).update();
+        jdbc.sql("UPDATE stock_count_item SET adjustment_quantity=:delta WHERE id=:id")
+                .param("delta", delta).param("id", line.id()).update();
+    }
+
+    public void finish(long count, boolean approved, long employee, String hash, String reason) {
+        jdbc.sql("""
+                UPDATE stock_count SET status=:status,approved_by_employee_id=:employee,
+                       approved_at=CASE WHEN :approved THEN UTC_TIMESTAMP(6) ELSE NULL END,
+                       decision_reason=:reason,decision_hash=:hash WHERE id=:id
+                """).param("status", approved ? "APPROVED" : "REJECTED").param("employee", approved ? employee : null)
+                .param("approved", approved).param("reason", reason).param("hash", hash).param("id", count).update();
+    }
+
     public List<Line> lines(List<Long> ids) {
         if (ids.isEmpty()) {
             return List.of();
         }
         return jdbc.sql("""
                 SELECT ci.stock_count_id,v.sku_code,ci.counted_quantity,ci.book_quantity,ci.reserved_at_count,
-                       ci.hold_reason IS NOT NULL AS on_hold
-                FROM stock_count_item ci JOIN inventory i ON i.id=ci.inventory_id
+                       (ci.hold_reason IS NOT NULL AND c.status<>'APPROVED' AND i.reservation_on_hold) AS on_hold
+                FROM stock_count_item ci JOIN stock_count c ON c.id=ci.stock_count_id JOIN inventory i ON i.id=ci.inventory_id
                 JOIN product_variant v ON v.id=i.product_variant_id
                 WHERE ci.stock_count_id IN (:counts) ORDER BY ci.stock_count_id,v.sku_code
                 """).param("counts", ids).query((r, n) -> new Line(r.getLong("stock_count_id"),
@@ -129,7 +175,7 @@ public class StockCountRepository {
     }
 
     private static Row row(ResultSet r, int n) throws SQLException {
-        return new Row(r.getLong("id"), r.getString("count_code"), r.getString("request_hash"),
+        return new Row(r.getLong("id"), r.getString("count_code"), r.getString("request_hash"), r.getString("decision_hash"),
                 r.getString("location_code"), r.getString("status"),
                 r.getObject("recorded_at", LocalDateTime.class).toInstant(ZoneOffset.UTC),
                 r.getLong("requested_by_employee_id"), r.getObject("approved_by_employee_id", Long.class));

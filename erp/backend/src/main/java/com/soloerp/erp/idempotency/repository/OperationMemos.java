@@ -37,9 +37,17 @@ public class OperationMemos {
                 .param("operation", operation).param("key", key).update();
     }
 
+    // 검증 결과로 상태만 보류한 경우 다음 승인 재시도를 위해 완료되지 않은 키를 지운다.
+    public void abandon(String source, String operation, String key) {
+        jdbc.sql("""
+                DELETE FROM idempotency_record WHERE source_system=:source AND operation=:operation
+                    AND idempotency_key=:key AND status='PROCESSING'
+                """).param("source", source).param("operation", operation).param("key", key).update();
+    }
+
     public void purgeMemos() {
         jdbc.sql("""
-                DELETE FROM idempotency_record WHERE operation IN ('RESERVATION_CREATE','RESERVATION_RELEASE','SALE_CONFIRM','SHIPMENT_CONFIRM','PURCHASE_CREATE','PURCHASE_ACTION','RECEIPT_CONFIRM','TRANSFER_REQUEST','TRANSFER_DECISION','TRANSFER_DISPATCH','TRANSFER_ARRIVAL','TRANSFER_EXCEPTION_REQUEST','TRANSFER_EXCEPTION_DECISION','STOCK_COUNT_CREATE')
+                DELETE FROM idempotency_record WHERE operation IN ('RESERVATION_CREATE','RESERVATION_RELEASE','SALE_CONFIRM','SHIPMENT_CONFIRM','PURCHASE_CREATE','PURCHASE_ACTION','RECEIPT_CONFIRM','TRANSFER_REQUEST','TRANSFER_DECISION','TRANSFER_DISPATCH','TRANSFER_ARRIVAL','TRANSFER_EXCEPTION_REQUEST','TRANSFER_EXCEPTION_DECISION','STOCK_COUNT_CREATE','STOCK_COUNT_DECISION')
                 AND completed_at < UTC_TIMESTAMP(6) - INTERVAL 7 DAY ORDER BY completed_at LIMIT 300
                 """).update();
     }

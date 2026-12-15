@@ -13,7 +13,7 @@ import com.soloerp.erp.inventory.repository.StockHistoryRepository;
 import com.soloerp.erp.inventory.service.InventoryWrites;
 import com.soloerp.erp.inventory.service.StaffInventory;
 import com.soloerp.erp.inventory.service.StaffLocationAccess;
-import com.soloerp.erp.transfer.dto.TransferDecision;
+import com.soloerp.erp.web.WorkflowDecision;
 import com.soloerp.erp.transfer.dto.TransferException;
 import com.soloerp.erp.transfer.dto.TransferExceptionCreate;
 import com.soloerp.erp.transfer.dto.TransferExceptionCreate.Type;
@@ -104,7 +104,7 @@ public class TransferExceptions {
 
     @Transactional(isolation = Isolation.READ_COMMITTED)
     public TransferException decide(String employeeId, String code, String exceptionCode, String token,
-                                     TransferDecision decision, String traceId) {
+                                     WorkflowDecision decision, String traceId) {
         var site = locations.require(employeeId, null, APPROVE_PERMISSION);
         var transfer = transfers.lockDestination(site.locationId(), CatalogInput.code(code, "transferId"))
                 .orElseThrow(TransferExceptions::missing);

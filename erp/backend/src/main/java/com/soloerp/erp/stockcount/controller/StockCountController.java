@@ -8,6 +8,7 @@ import com.soloerp.erp.stockcount.dto.CountCreate;
 import com.soloerp.erp.stockcount.dto.StockCount;
 import com.soloerp.erp.stockcount.service.StockCounts;
 import com.soloerp.erp.web.TraceIdFilter;
+import com.soloerp.erp.web.WorkflowDecision;
 
 import io.swagger.v3.oas.annotations.media.Content;
 import io.swagger.v3.oas.annotations.media.Schema;
@@ -31,7 +32,8 @@ import tools.jackson.databind.JsonNode;
 
 @RestController
 @RequestMapping(path = "/api/v1/stock-counts", produces = MediaType.APPLICATION_JSON_VALUE)
-@PreAuthorize("hasAuthority('PERMISSION_" + StaffInventory.READ_PERMISSION + "')")
+@PreAuthorize("hasAnyAuthority('PERMISSION_" + StaffInventory.READ_PERMISSION + "', 'PERMISSION_"
+        + StockCounts.APPROVE_PERMISSION + "')")
 public class StockCountController {
     private final StockCounts counts;
 
@@ -53,6 +55,17 @@ public class StockCountController {
                 response.getHeader(TraceIdFilter.TRACE_HEADER));
     }
 
+    // 같은 장소의 별도 승인자가 현재 예약량과 최신 실사를 확인해 조정한다.
+    @PostMapping(path = "/{id}/decisions", consumes = MediaType.APPLICATION_JSON_VALUE)
+    @PreAuthorize("hasAuthority('PERMISSION_" + StockCounts.APPROVE_PERMISSION + "')")
+    @io.swagger.v3.oas.annotations.parameters.RequestBody(required = true,
+            content = @Content(schema = @Schema(implementation = WorkflowDecision.class)))
+    public StockCount decide(@PathVariable String id, @RequestHeader(name = "Idempotency-Key", required = false) String key,
+                             @RequestBody JsonNode body, @AuthenticationPrincipal StaffPrincipal staff,
+                             HttpServletResponse response) {
+        return counts.decide(staff.session().employeeId(), id, key, WorkflowDecision.from(body),
+                response.getHeader(TraceIdFilter.TRACE_HEADER));
+    }
     // 담당 장소의 실사 결과를 상태별로 조회한다.
     @GetMapping
     public Page<StockCount> list(@RequestParam(required = false) String locationId,

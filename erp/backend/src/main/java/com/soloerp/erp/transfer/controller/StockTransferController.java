@@ -7,7 +7,7 @@ import com.soloerp.erp.inventory.service.StaffInventory;
 import com.soloerp.erp.transfer.dto.StockTransfer;
 import com.soloerp.erp.transfer.dto.TransferArrival;
 import com.soloerp.erp.transfer.dto.TransferCreate;
-import com.soloerp.erp.transfer.dto.TransferDecision;
+import com.soloerp.erp.web.WorkflowDecision;
 import com.soloerp.erp.transfer.dto.TransferDispatch;
 import com.soloerp.erp.transfer.service.StockTransfers;
 import com.soloerp.erp.web.TraceIdFilter;
@@ -61,11 +61,11 @@ public class StockTransferController {
     @PostMapping(path = "/{id}/decisions", consumes = MediaType.APPLICATION_JSON_VALUE)
     @PreAuthorize("hasAuthority('PERMISSION_" + StockTransfers.APPROVE_PERMISSION + "')")
     @io.swagger.v3.oas.annotations.parameters.RequestBody(required = true,
-            content = @Content(schema = @Schema(implementation = TransferDecision.class)))
+            content = @Content(schema = @Schema(implementation = WorkflowDecision.class)))
     public StockTransfer decide(@PathVariable String id, @RequestHeader(name = "Idempotency-Key", required = false) String key,
                                 @RequestBody JsonNode body, @AuthenticationPrincipal StaffPrincipal staff,
                                 HttpServletResponse response) {
-        return transfers.decide(staff.session().employeeId(), id, key, TransferDecision.from(body),
+        return transfers.decide(staff.session().employeeId(), id, key, WorkflowDecision.from(body),
                 response.getHeader(TraceIdFilter.TRACE_HEADER));
     }
 
