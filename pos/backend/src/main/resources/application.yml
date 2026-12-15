@@ -18,6 +18,12 @@ spring:
 server:
   port: ${SERVER_PORT:8081}
 
+pos:
+  erp:
+    url: ${ERP_API_URL:http://127.0.0.1:8080}
+    client-id: ${ERP_POS_CLIENT_ID:}
+    client-secret: ${ERP_POS_CLIENT_SECRET:}
+
 management:
   endpoints:
     web:
