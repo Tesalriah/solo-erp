@@ -1,0 +1,164 @@
+package com.soloerp.erp.transfer.service;
+
+import java.util.List;
+import java.util.Locale;
+import java.util.Set;
+import java.util.UUID;
+import java.util.stream.Collectors;
+
+import com.soloerp.erp.audit.repository.AuditLog;
+import com.soloerp.erp.catalog.dto.CatalogInput;
+import com.soloerp.erp.catalog.dto.CatalogInput.Search;
+import com.soloerp.erp.catalog.dto.CatalogResponse.Page;
+import com.soloerp.erp.idempotency.repository.OperationMemos;
+import com.soloerp.erp.inventory.service.InventoryWrites;
+import com.soloerp.erp.inventory.service.StaffInventory;
+import com.soloerp.erp.inventory.service.StaffLocationAccess;
+import com.soloerp.erp.transfer.dto.StockTransfer;
+import com.soloerp.erp.transfer.dto.TransferCreate;
+import com.soloerp.erp.transfer.dto.TransferDecision;
+import com.soloerp.erp.transfer.repository.TransferRepository;
+import com.soloerp.erp.transfer.repository.TransferRepository.Row;
+import com.soloerp.erp.transfer.repository.TransferRepository.TransferLine;
+import com.soloerp.erp.transfer.repository.TransferRepository.Variant;
+import com.soloerp.erp.web.ApiProblem;
+
+import org.springframework.http.HttpStatus;
+import org.springframework.security.access.AccessDeniedException;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
+import org.springframework.transaction.annotation.Transactional;
+
+import tools.jackson.databind.ObjectMapper;
+
+@Service
+@Transactional(readOnly = true)
+public class StockTransfers {
+    public static final String REQUEST_PERMISSION = "inventory:transfer";
+    public static final String APPROVE_PERMISSION = "inventory:transfer-approve";
+    private static final String CREATE = "TRANSFER_REQUEST";
+    private static final String DECIDE = "TRANSFER_DECISION";
+    private static final Set<String> STATUSES = Set.of("REQUESTED", "APPROVED", "REJECTED", "IN_TRANSIT", "EXCEPTION", "COMPLETED");
+
+    private final StaffLocationAccess locations;
+    private final TransferRepository transfers;
+    private final OperationMemos memos;
+    private final InventoryWrites hashes;
+    private final AuditLog audit;
+    private final ObjectMapper json;
+
+    StockTransfers(StaffLocationAccess locations, TransferRepository transfers, OperationMemos memos,
+                   InventoryWrites hashes, AuditLog audit, ObjectMapper json) {
+        this.locations = locations;
+        this.transfers = transfers;
+        this.memos = memos;
+        this.hashes = hashes;
+        this.audit = audit;
+        this.json = json;
+    }
+
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public StockTransfer request(String employeeId, String token, TransferCreate input, String traceId) {
+        var assigned = locations.require(employeeId, input.sourceLocationId(), StaffInventory.READ_PERMISSION, REQUEST_PERMISSION);
+        long employee = Long.parseLong(employeeId);
+        String scope = "ERP_STAFF_" + employeeId;
+        String key = InventoryWrites.key(token);
+        String hash = hashes.hash(input);
+        var memo = memos.lockMemo(scope, CREATE, key, hash);
+        InventoryWrites.verifyHash(hash, memo.hash());
+        if (memo.result() != null) {
+            return json.readValue(memo.result(), StockTransfer.class);
+        }
+        var row = transfers.byRequest(employee, input.transferRequestId())
+                .orElseGet(() -> insert(assigned.locationId(), employee, input, hash, traceId));
+        InventoryWrites.verifyHash(hash, row.hash());
+        var result = details(row);
+        memos.complete(scope, CREATE, key, 201, json.writeValueAsString(result));
+        return result;
+    }
+
+    private Row insert(long assigned, long employee, TransferCreate input, String hash, String traceId) {
+        var source = transfers.activeLocation(input.sourceLocationId()).orElseThrow(() -> conflict("활성 출발 장소를 선택해 주세요."));
+        var destination = transfers.activeLocation(input.destinationLocationId()).orElseThrow(() -> conflict("활성 도착 장소를 선택해 주세요."));
+        if (source.id() != assigned || source.id() == destination.id()
+                || !Set.of("WAREHOUSE", "STORE").contains(source.type()) || !"STORE".equals(destination.type())) {
+            throw conflict("물류센터에서 매장으로 또는 매장 사이에서 이동을 요청할 수 있습니다.");
+        }
+        var skuCodes = input.items().stream().map(TransferCreate.Item::skuId).toList();
+        var variants = transfers.activeVariants(skuCodes).stream().collect(Collectors.toMap(
+                variant -> variant.sku().toUpperCase(Locale.ROOT), Variant::id));
+        if (variants.size() != skuCodes.size()) {
+            throw conflict("이동할 수 있는 활성 SKU를 확인해 주세요.");
+        }
+        String code = "TRF-" + UUID.randomUUID();
+        transfers.tryAdd(code, source.id(), destination.id(), employee, input.transferRequestId(), hash);
+        var row = transfers.byRequest(employee, input.transferRequestId()).orElseThrow(StockTransfers::missing);
+        if (code.equals(row.code())) {
+            input.items().forEach(item -> transfers.addLine(row.id(), variants.get(item.skuId()), item.quantity()));
+            audit.recordSuccess("EMPLOYEE", Long.toString(employee), CREATE, "STOCK_TRANSFER", code, traceId);
+        }
+        return row;
+    }
+
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public StockTransfer decide(String employeeId, String code, String token, TransferDecision decision, String traceId) {
+        var assigned = locations.require(employeeId, null, APPROVE_PERMISSION);
+        var row = transfers.lockSource(assigned.locationId(), CatalogInput.code(code, "transferId"))
+                .orElseThrow(StockTransfers::missing);
+        long employee = Long.parseLong(employeeId);
+        if (employee == row.requestedBy()) {
+            throw new AccessDeniedException("본인이 요청한 이동을 승인하거나 반려할 수 없습니다.");
+        }
+        String scope = "ERP_STAFF_" + employeeId;
+        String key = InventoryWrites.key(token);
+        String hash = hashes.hash(List.of(row.code(), decision));
+        var memo = memos.lockMemo(scope, DECIDE, key, hash);
+        InventoryWrites.verifyHash(hash, memo.hash());
+        if (memo.result() != null) {
+            return json.readValue(memo.result(), StockTransfer.class);
+        }
+        if (!"REQUESTED".equals(row.status())) {
+            throw conflict("승인 대기 상태의 이동만 처리할 수 있습니다.");
+        }
+        // 승인 단계에는 재고를 예약하거나 차감하지 않는다.
+        boolean approved = "APPROVE".equals(decision.action());
+        transfers.decide(row.id(), approved, employee, decision.reason());
+        audit.recordSuccess("EMPLOYEE", employeeId, "TRANSFER_" + decision.action(), "STOCK_TRANSFER",
+                row.code(), traceId, decision.reason());
+        var result = details(transfers.detail(assigned.locationId(), row.code()).orElseThrow(StockTransfers::missing));
+        memos.complete(scope, DECIDE, key, 200, json.writeValueAsString(result));
+        return result;
+    }
+
+    public Page<StockTransfer> list(String employee, String location, String status, Search page) {
+        var assigned = locations.requireAny(employee, CatalogInput.code(location, "locationId"), StaffInventory.READ_PERMISSION, APPROVE_PERMISSION);
+        if (status != null && !STATUSES.contains(status)) {
+            throw new ApiProblem(HttpStatus.BAD_REQUEST, "VALIDATION_FAILED", "재고 이동 상태 값을 확인해 주세요.");
+        }
+        var rows = transfers.list(assigned.locationId(), status, page);
+        var visible = rows.stream().limit(page.size()).toList();
+        var lines = transfers.lines(visible.stream().map(Row::id).toList()).stream().collect(
+                Collectors.groupingBy(TransferLine::transferId, Collectors.mapping(TransferLine::item, Collectors.toList())));
+        var items = visible.stream().map(row -> row.response(lines.getOrDefault(row.id(), List.of()))).toList();
+        return new Page<>(items, page.page(), page.size(), rows.size() > page.size());
+    }
+
+    public StockTransfer detail(String employee, String code) {
+        var assigned = locations.requireAny(employee, null, StaffInventory.READ_PERMISSION, APPROVE_PERMISSION);
+        return transfers.detail(assigned.locationId(), CatalogInput.code(code, "transferId"))
+                .map(this::details).orElseThrow(StockTransfers::missing);
+    }
+
+    private StockTransfer details(Row row) {
+        return row.response(transfers.lines(List.of(row.id())).stream().map(TransferLine::item).toList());
+    }
+
+    private static ApiProblem conflict(String message) {
+        return new ApiProblem(HttpStatus.CONFLICT, "STATE_CONFLICT", message);
+    }
+
+    private static ApiProblem missing() {
+        return new ApiProblem(HttpStatus.NOT_FOUND, "NOT_FOUND",
+                "담당 장소에서 이동 내역을 찾을 수 없습니다.");
+    }
+}

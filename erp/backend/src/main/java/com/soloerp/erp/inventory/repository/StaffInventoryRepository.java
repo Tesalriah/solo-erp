@@ -35,6 +35,10 @@ public class StaffInventoryRepository {
 
     // 로그인 당시 저장된 소속 대신 현재 권한과 담당 장소를 함께 조회한다.
     public Optional<Assignment> assignment(long employeeId, String... permissions) {
+        return assignment(employeeId, permissions.length, permissions);
+    }
+
+    public Optional<Assignment> assignment(long employeeId, int minimum, String... permissions) {
         return jdbc.sql("""
                 SELECT l.id, l.code
                 FROM employee e
@@ -46,8 +50,8 @@ public class StaffInventoryRepository {
                 WHERE e.id = :employeeId AND e.employment_status = 'ACTIVE'
                       AND u.active = true AND p.code IN (:permissions)
                 GROUP BY l.id, l.code
-                HAVING COUNT(DISTINCT p.code) = :permissionCount
-                """).param("employeeId", employeeId).param("permissions", List.of(permissions)).param("permissionCount", permissions.length)
+                HAVING COUNT(DISTINCT p.code) >= :permissionCount
+                """).param("employeeId", employeeId).param("permissions", List.of(permissions)).param("permissionCount", minimum)
                 .query((row, index) -> new Assignment(row.getLong("id"), row.getString("code"))).optional();
     }
 
