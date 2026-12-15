@@ -37,7 +37,7 @@ class ErpStaffClientTest {
         erp.createContext("/oauth2/token", this::issue);
         erp.createContext("/api/v1/employees/" + STAFF + "/pos-access", this::lookup);
         erp.start();
-        pos = new ErpStaffClient("http://127.0.0.1:" + erp.getAddress().getPort(), "pos-test", "fixture-only");
+        pos = new ErpStaffClient(new ErpClient("http://127.0.0.1:" + erp.getAddress().getPort(), "pos-test", "fixture-only"));
     }
 
     @AfterEach
