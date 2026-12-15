@@ -19,7 +19,7 @@ import com.soloerp.erp.inventory.service.StaffLocationAccess;
 import com.soloerp.erp.transfer.dto.StockTransfer;
 import com.soloerp.erp.transfer.dto.TransferArrival;
 import com.soloerp.erp.transfer.dto.TransferCreate;
-import com.soloerp.erp.transfer.dto.TransferDecision;
+import com.soloerp.erp.web.WorkflowDecision;
 import com.soloerp.erp.transfer.dto.TransferDispatch;
 import com.soloerp.erp.transfer.repository.TransferRepository;
 import com.soloerp.erp.transfer.repository.TransferRepository.Row;
@@ -113,7 +113,7 @@ public class StockTransfers {
     }
 
     @Transactional(isolation = Isolation.READ_COMMITTED)
-    public StockTransfer decide(String employeeId, String code, String token, TransferDecision decision, String traceId) {
+    public StockTransfer decide(String employeeId, String code, String token, WorkflowDecision decision, String traceId) {
         var assigned = locations.require(employeeId, null, APPROVE_PERMISSION);
         var row = transfers.lockSource(assigned.locationId(), CatalogInput.code(code, "transferId"))
                 .orElseThrow(StockTransfers::missing);

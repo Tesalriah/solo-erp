@@ -1798,11 +1798,14 @@ class ErpApplicationTests {
                 WHERE v.sku_code IN ('CNT-SKU-A','CNT-SKU-B') AND l.code='CNT-WH'
                 """).update();
 
-        try (var admin = new Browser(); var worker = new Browser(); var outsider = new Browser();
+        try (var admin = new Browser(); var worker = new Browser(); var outsider = new Browser(); var reviewer = new Browser();
              var client = HttpClient.newHttpClient(); var calls = Executors.newVirtualThreadPerTaskExecutor()) {
             String adminToken = loginAdmin(admin);
             String role = jdbc.sql("SELECT id FROM `role` WHERE code='INVENTORY_OPERATOR'").query(Long.class).single().toString();
-            String workerId = transferEmployee(admin, adminToken, worker, "count-worker", "CNT-WH", List.of(role));
+            String approvalRole = jdbc.sql("SELECT id FROM `role` WHERE code='STOCK_COUNT_APPROVER'").query(Long.class).single().toString();
+            String workerId = transferEmployee(admin, adminToken, worker, "count-worker", "CNT-WH", List.of(role, approvalRole));
+            String reviewerId = transferEmployee(admin, adminToken, reviewer, "count-reviewer", "CNT-WH", List.of(approvalRole));
+            String reviewToken = csrf(reviewer);
             transferEmployee(admin, adminToken, outsider, "count-outsider", "CNT-OTHER", List.of(role));
             String csrf = csrf(worker);
             var channel = serviceJwtTokens.issue("count-shop", List.of("reservations:read", "reservations:write"),
@@ -1852,6 +1855,52 @@ class ErpApplicationTests {
             assertThat(jdbc.sql("""
                     SELECT COUNT(*) FROM inventory_history WHERE reference_id=:reference AND event_type='STOCK_COUNT_HOLD'
                     """).param("reference", code).query(Long.class).single()).isEqualTo(1L);
+
+            // 승인 전에는 기존 예약을 손대지 않고, 해제 후 최신 수량에 실사 차이만 적용한다.
+            String decisionPath = route + "/" + code + "/decisions";
+            String approval = json.writeValueAsString(Map.of("action", "APPROVE", "reason", "실사와 예약 재확인"));
+            assertThat(readCatalog(reviewer, route + "/" + code).path("status").asString()).isEqualTo("ON_HOLD");
+            assertError(worker.send("POST", decisionPath, csrf, approval, "self-count"), 403, "FORBIDDEN");
+            assertError(reviewer.send("POST", decisionPath, reviewToken, approval, "count-approve"),
+                    409, "RESERVATION_ON_HOLD");
+            assertThat(saleStock("CNT-WH", "CNT-SKU-A")).containsExactly(10, 6);
+
+            assertThat(reservationRequest(client, "DELETE", reservationsRoute + "/" + activeReservation,
+                    channel, "cnt-release", null).statusCode()).isEqualTo(204);
+            jdbc.sql("""
+                    UPDATE inventory i JOIN location l ON l.id=i.location_id JOIN product_variant v ON v.id=i.product_variant_id
+                    SET i.on_hand_quantity=12 WHERE l.code='CNT-WH' AND v.sku_code='CNT-SKU-B'
+                    """).update();
+            var approved = reviewer.send("POST", decisionPath, reviewToken, approval, "count-approve");
+            assertThat(approved.statusCode()).isEqualTo(200);
+            var adjusted = body(approved);
+            assertThat(adjusted.path("status").asString()).isEqualTo("APPROVED");
+            assertThat(adjusted.path("approvedBy").asString()).isEqualTo(reviewerId);
+            assertThat(adjusted.path("items").get(0).path("hold").asBoolean()).isFalse();
+            assertThat(reviewer.send("POST", decisionPath, reviewToken, approval, "count-approve-repeat").statusCode()).isEqualTo(200);
+            assertThat(saleStock("CNT-WH", "CNT-SKU-A")).containsExactly(4, 0);
+            assertThat(saleStock("CNT-WH", "CNT-SKU-B")).containsExactly(9, 1);
+            assertThat(jdbc.sql("""
+                    SELECT i.defective_quantity FROM inventory i JOIN location l ON l.id=i.location_id
+                    JOIN product_variant v ON v.id=i.product_variant_id WHERE l.code='CNT-WH' AND v.sku_code='CNT-SKU-A'
+                    """).query(Integer.class).single()).isEqualTo(2);
+            assertThat(reservationRequest(client, "POST", reservationsRoute, channel, "cnt-after-approve",
+                    Map.of("reservationRequestId", "CNT-REQ-AFTER", "externalTransactionId", "CNT-ORDER-AFTER",
+                            "locationId", "CNT-WH", "items", List.of(Map.of("skuId", "CNT-SKU-A", "quantity", 1))))
+                    .statusCode()).isEqualTo(201);
+
+            // 같은 품목의 새 실사가 들어오면 이전 실사로 정상재고를 다시 바꿀 수 없다.
+            var earlier = worker.send("POST", route, csrf, payload.replace("COUNT-R1", "COUNT-OLD"), "count-old");
+            var newer = worker.send("POST", route, csrf, payload.replace("COUNT-R1", "COUNT-NEW"), "count-new");
+            assertThat(List.of(earlier.statusCode(), newer.statusCode())).containsExactly(201, 201);
+            String stalePath = route + "/" + body(earlier).path("stockCountId").asString() + "/decisions";
+            assertError(reviewer.send("POST", stalePath, reviewToken, approval, "count-stale"), 409, "STATE_CONFLICT");
+            String latestPath = route + "/" + body(newer).path("stockCountId").asString() + "/decisions";
+            String reject = json.writeValueAsString(Map.of("action", "REJECT", "reason", "실사 기록 재검토"));
+            assertThat(body(reviewer.send("POST", latestPath, reviewToken, reject, "count-reject")).path("status").asString())
+                    .isEqualTo("REJECTED");
+            assertThat(saleStock("CNT-WH", "CNT-SKU-A")).containsExactly(4, 1);
+
         }
     }
 

@@ -4,7 +4,7 @@ import com.soloerp.erp.auth.security.StaffPrincipal;
 import com.soloerp.erp.catalog.dto.CatalogInput.Search;
 import com.soloerp.erp.catalog.dto.CatalogResponse.Page;
 import com.soloerp.erp.inventory.service.StaffInventory;
-import com.soloerp.erp.transfer.dto.TransferDecision;
+import com.soloerp.erp.web.WorkflowDecision;
 import com.soloerp.erp.transfer.dto.TransferException;
 import com.soloerp.erp.transfer.dto.TransferExceptionCreate;
 import com.soloerp.erp.transfer.service.StockTransfers;
@@ -67,12 +67,12 @@ public class TransferExceptionController {
     @PostMapping(path = "/{exceptionId}/decisions", consumes = MediaType.APPLICATION_JSON_VALUE)
     @PreAuthorize("hasAuthority('PERMISSION_" + TransferExceptions.APPROVE_PERMISSION + "')")
     @io.swagger.v3.oas.annotations.parameters.RequestBody(required = true,
-            content = @Content(schema = @Schema(implementation = TransferDecision.class)))
+            content = @Content(schema = @Schema(implementation = WorkflowDecision.class)))
     public TransferException decide(@PathVariable String id, @PathVariable String exceptionId,
                                     @RequestHeader(name = "Idempotency-Key", required = false) String key,
                                     @RequestBody JsonNode body, @AuthenticationPrincipal StaffPrincipal staff,
                                     HttpServletResponse response) {
-        return exceptions.decide(staff.session().employeeId(), id, exceptionId, key, TransferDecision.from(body),
+        return exceptions.decide(staff.session().employeeId(), id, exceptionId, key, WorkflowDecision.from(body),
                 response.getHeader(TraceIdFilter.TRACE_HEADER));
     }
 }
