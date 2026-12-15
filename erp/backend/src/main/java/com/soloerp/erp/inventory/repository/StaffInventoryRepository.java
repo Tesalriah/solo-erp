@@ -104,4 +104,21 @@ public class StaffInventoryRepository {
                 row.getInt("on_hand_quantity"), row.getInt("reserved_quantity"), row.getInt("available_quantity"),
                 row.getInt("defective_quantity"), row.getInt("safety_stock_quantity"), row.getBoolean("reservation_on_hold"));
     }
+    // 최초 입고는 SKU·장소의 유일 키로 재고 행을 만들고 기존 행은 그대로 잠근다.
+    public long ensureStock(long variant, long location) {
+        jdbc.sql("""
+                INSERT INTO inventory (product_variant_id,location_id) VALUES (:variant,:location)
+                ON DUPLICATE KEY UPDATE id=id
+                """).param("variant", variant).param("location", location).update();
+        return jdbc.sql("SELECT id FROM inventory WHERE product_variant_id=:variant AND location_id=:location")
+                .param("variant", variant).param("location", location).query(Long.class).single();
+    }
+
+    public boolean addOnHand(long inventory, int quantity) {
+        return jdbc.sql("""
+                UPDATE inventory SET on_hand_quantity=on_hand_quantity+:quantity
+                WHERE id=:inventory AND on_hand_quantity<=2147483647-:quantity
+                """).param("inventory", inventory).param("quantity", quantity).update() == 1;
+    }
+
 }

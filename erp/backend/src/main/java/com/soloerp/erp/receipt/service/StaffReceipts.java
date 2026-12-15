@@ -10,6 +10,7 @@ import com.soloerp.erp.catalog.dto.CatalogInput;
 import com.soloerp.erp.catalog.dto.CatalogInput.Search;
 import com.soloerp.erp.catalog.dto.CatalogResponse.Page;
 import com.soloerp.erp.idempotency.repository.OperationMemos;
+import com.soloerp.erp.inventory.repository.StaffInventoryRepository;
 import com.soloerp.erp.inventory.repository.StockHistoryRepository;
 import com.soloerp.erp.inventory.service.InventoryWrites;
 import com.soloerp.erp.inventory.service.StaffInventory;
@@ -42,11 +43,12 @@ public class StaffReceipts {
     private final OperationMemos memos;
     private final InventoryWrites hashes;
     private final StockHistoryRepository history;
+    private final StaffInventoryRepository stock;
     private final AuditLog audit;
     private final ObjectMapper json;
 
     StaffReceipts(StaffLocationAccess locations, PurchaseRepository purchases, ReceiptRepository receipts,
-                  OperationMemos memos, InventoryWrites hashes, StockHistoryRepository history, AuditLog audit,
+                  OperationMemos memos, InventoryWrites hashes, StockHistoryRepository history, StaffInventoryRepository stock, AuditLog audit,
                   ObjectMapper json) {
         this.locations = locations;
         this.purchases = purchases;
@@ -54,6 +56,7 @@ public class StaffReceipts {
         this.memos = memos;
         this.hashes = hashes;
         this.history = history;
+        this.stock = stock;
         this.audit = audit;
         this.json = json;
     }
@@ -121,8 +124,8 @@ public class StaffReceipts {
             if (!purchases.receiveItem(target.itemId(), quantity)) {
                 throw conflict("입고 수량이 발주의 남은 입고 가능량을 초과합니다.");
             }
-            long inventory = receipts.ensureStock(target.variantId(), receipt.locationId());
-            if (!receipts.addOnHand(inventory, quantity)) {
+            long inventory = stock.ensureStock(target.variantId(), receipt.locationId());
+            if (!stock.addOnHand(inventory, quantity)) {
                 throw conflict("입고 후 보유재고가 지원하는 최대 수량을 초과합니다.");
             }
             receipts.addLine(receipt.id(), target.itemId(), quantity);

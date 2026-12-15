@@ -151,6 +151,68 @@ public class TransferRepository {
                 .param("id", transfer).param("hash", hash).update();
     }
 
+    public record Arrival(long id, String hash) {
+    }
+
+    public record ArrivalLine(long id, long variantId, String sku, int remaining) {
+    }
+
+    // 출고가 사용하는 이동 헤더를 도착지 권한 범위로 잠근다.
+    public Optional<Row> lockDestination(long destination, String code) {
+        return jdbc.sql(TRANSFER + " WHERE t.destination_location_id=:destination AND t.transfer_number=:code FOR UPDATE")
+                .param("destination", destination).param("code", code).query(TransferRepository::row).optional();
+    }
+
+    public Optional<Arrival> arrival(long transfer, String request) {
+        return jdbc.sql("SELECT id,request_hash FROM stock_transfer_arrival WHERE transfer_id=:id AND request_id=:request")
+                .param("id", transfer).param("request", request)
+                .query((r, n) -> new Arrival(r.getLong("id"), r.getString("request_hash"))).optional();
+    }
+
+    public void addArrival(long transfer, String request, String hash) {
+        jdbc.sql("INSERT INTO stock_transfer_arrival (transfer_id,request_id,request_hash) VALUES (:id,:request,:hash)")
+                .param("id", transfer).param("request", request).param("hash", hash).update();
+    }
+
+    // SKU 내부 ID 순서로 입고하여 서로 다른 이동 건이 같은 재고를 갱신할 때 순서를 맞춘다.
+    public List<ArrivalLine> arrivalLines(long transfer, List<String> skus) {
+        return jdbc.sql("""
+                SELECT ti.id,v.id AS variant_id,v.sku_code,
+                       ti.shipped_quantity-ti.received_quantity-ti.approved_loss_quantity AS remaining
+                FROM stock_transfer_item ti JOIN product_variant v ON v.id=ti.product_variant_id
+                WHERE ti.stock_transfer_id=:transfer AND ti.shipped_quantity>0 AND v.sku_code IN (:skus)
+                ORDER BY v.id
+                """).param("transfer", transfer).param("skus", skus)
+                .query((r, n) -> new ArrivalLine(r.getLong("id"), r.getLong("variant_id"),
+                        r.getString("sku_code"), r.getInt("remaining"))).list();
+    }
+
+    public void recordArrival(long arrival, long line, int observed, int confirmed, long employee) {
+        jdbc.sql("""
+                INSERT INTO stock_transfer_event (arrival_id,transfer_item_id,event_type,observed_quantity,
+                                                  confirmed_quantity,actor_employee_id,occurred_at)
+                VALUES (:arrival,:item,'ARRIVAL',:observed,:confirmed,:employee,UTC_TIMESTAMP(6))
+                """).param("arrival", arrival).param("item", line).param("observed", observed)
+                .param("confirmed", confirmed).param("employee", employee).update();
+        if (confirmed > 0) {
+            jdbc.sql("UPDATE stock_transfer_item SET received_quantity=received_quantity+:quantity WHERE id=:id")
+                    .param("id", line).param("quantity", confirmed).update();
+        }
+    }
+
+    public void refreshArrivalStatus(long transfer) {
+        jdbc.sql("""
+                UPDATE stock_transfer t SET t.status=CASE
+                    WHEN EXISTS (SELECT 1 FROM stock_transfer_event e JOIN stock_transfer_item i ON i.id=e.transfer_item_id
+                                 WHERE i.stock_transfer_id=t.id AND e.event_type='ARRIVAL'
+                                   AND e.observed_quantity>e.confirmed_quantity) THEN 'EXCEPTION'
+                    WHEN EXISTS (SELECT 1 FROM stock_transfer_item i WHERE i.stock_transfer_id=t.id
+                                   AND i.shipped_quantity>i.received_quantity+i.approved_loss_quantity) THEN 'IN_TRANSIT'
+                    ELSE 'COMPLETED' END
+                WHERE t.id=:id
+                """).param("id", transfer).update();
+    }
+
     public List<TransferLine> lines(List<Long> ids) {
         if (ids.isEmpty()) {
             return List.of();
