@@ -47,6 +47,7 @@ class PosSessionIntegrationTests {
     private static final String LOGIN_ID = "pos-fixture";
     private static final String PASSWORD = UUID.randomUUID() + "비".repeat(92);
     private static final String CSRF = "/api/v1/auth/csrf";
+    private static final String SALES = "/api/v1/sales";
     private static final String SESSIONS = "/api/v1/auth/sessions";
     private static final String SESSION = "/api/v1/auth/session";
     private static final String PRODUCTS = "/api/v1/products";
@@ -99,6 +100,32 @@ class PosSessionIntegrationTests {
         jdbc.sql("""
                 INSERT INTO user_account (id, employee_id, login_id, password_hash) VALUES (40, 30, :login, :hash)
                 """).param("login", LOGIN_ID).param("hash", passwords.encode(PASSWORD)).update();
+        seedSales(jdbc);
+    }
+
+    private static void seedSales(JdbcClient jdbc) {
+        jdbc.sql("""
+                INSERT INTO employee (id, erp_employee_code, store_id, active)
+                VALUES (31, 'EMP-31', 20, FALSE)
+                """).update();
+        jdbc.sql("""
+                INSERT INTO terminal (id, store_id, code) VALUES (50, 10, 'SEOUL-01'), (51, 20, 'BUSAN-01')
+                """).update();
+        jdbc.sql("""
+                INSERT INTO sales (id, store_id, employee_id, terminal_id, external_transaction_id,
+                    status, integration_status, created_at, completed_at)
+                VALUES
+                    (60, 10, 31, 50, 'OLD-SEOUL', 'COMPLETED', 'SUCCEEDED', '2026-12-01 00:00:00', '2026-12-01 00:00:10'),
+                    (61, 10, 30, 50, 'NEW-SEOUL', 'PENDING_PAYMENT', 'PENDING', '2026-12-01 01:00:00', NULL),
+                    (62, 20, 31, 51, 'NEW-BUSAN', 'COMPLETED', 'SUCCEEDED', '2026-12-01 01:00:00', '2026-12-01 01:00:10')
+                """).update();
+        jdbc.sql("""
+                INSERT INTO sales_item (sales_id, external_item_id, sku_code, product_name, quantity,
+                    unit_price, discount_amount, paid_amount)
+                VALUES (60, 'ITEM-60', 'TS-NM', '판매 당시 티셔츠', 2, 12000, 2000, 22000),
+                    (61, 'ITEM-61', 'TS-NM', '티셔츠', 1, 12000, 0, 12000),
+                    (62, 'ITEM-62', 'TS-NM', '다른 매장 티셔츠', 1, 15000, 0, 15000)
+                """).update();
     }
 
     @BeforeEach
@@ -257,6 +284,55 @@ class PosSessionIntegrationTests {
         LOOKUP_STATUS.set(503);
         assertError(503, "ERP_UNAVAILABLE", send("GET", STOCK + "TS-NM", null, null));
         assertEquals(2, STOCK_CALLS.get());
+    }
+
+    // 세션 매장의 판매만 최신순으로 보여주며, 상태 필터와 UTC로 변환한 기간 경계를 검증한다.
+    @Test
+    void listsOnlyCurrentStoreSalesWithStablePaginationAndFilters() throws Exception {
+        assertError(401, "UNAUTHENTICATED", send("GET", SALES, null, null));
+        assertEquals(200, login(token(send("GET", CSRF, null, null))).statusCode());
+        var first = send("GET", SALES + "?size=1&storeId=20", null, null);
+        assertEquals(200, first.statusCode(), first.body());
+        var page = json.readTree(first.body());
+        assertTrue(page.path("hasNext").asBoolean());
+        assertEquals("NEW-SEOUL", page.path("items").get(0).path("clientSaleId").asString());
+
+        var second = send("GET", SALES + "?size=1&page=1", null, null);
+        assertEquals(200, second.statusCode(), second.body());
+        var next = json.readTree(second.body());
+        assertFalse(next.path("hasNext").asBoolean());
+        assertEquals("OLD-SEOUL", next.path("items").get(0).path("clientSaleId").asString());
+
+        var filtered = send("GET", SALES + "?status=COMPLETED&from=2026-12-01T09:00:00%2B09:00"
+                + "&to=2026-12-01T00:00:00Z&clientSaleId=OLD-SEOUL", null, null);
+        assertEquals(200, filtered.statusCode(), filtered.body());
+        assertEquals(1, json.readTree(filtered.body()).path("items").size());
+        var denied = send("GET", SALES + "?clientSaleId=NEW-BUSAN", null, null);
+        assertEquals(200, denied.statusCode(), denied.body());
+        assertEquals(0, json.readTree(denied.body()).path("items").size());
+
+        assertError(400, "VALIDATION_FAILED", send("GET", SALES + "?status=UNKNOWN", null, null));
+        assertError(400, "VALIDATION_FAILED", send("GET", SALES + "?from=2026-12-02T00:00:00Z&to=2026-12-01T00:00:00Z", null, null));
+    }
+
+    // 과거 직원이 이동·비활성화되어도 판매 당시 매장에서 스냅샷을 읽고, 타 매장에서는 숨긴다.
+    @Test
+    void keepsHistoricalSaleSnapshotWithoutExposingOtherStores() throws Exception {
+        assertEquals(200, login(token(send("GET", CSRF, null, null))).statusCode());
+        var current = send("GET", SALES + "/60", null, null);
+        assertEquals(200, current.statusCode(), current.body());
+        var sale = json.readTree(current.body());
+        assertEquals("10", sale.path("storeId").asString());
+        assertEquals("2026-12-01T00:00:10Z", sale.path("completedAt").asString());
+        var line = sale.path("items").get(0);
+        assertEquals("판매 당시 티셔츠", line.path("productName").asString());
+        assertEquals("22000", line.path("paidAmount").asString());
+        assertEquals(31L, jdbc.sql("SELECT employee_id FROM sales WHERE id=60").query(Long.class).single());
+
+        assertError(404, "NOT_FOUND", send("GET", SALES + "/62", null, null));
+        assertError(404, "NOT_FOUND", send("GET", SALES + "/9223372036854775808", null, null));
+        LOOKUP_STATUS.set(503);
+        assertError(503, "ERP_UNAVAILABLE", send("GET", SALES + "/60", null, null));
     }
 
     private HttpResponse<String> login(String csrf) throws Exception {
