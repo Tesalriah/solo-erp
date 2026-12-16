@@ -3,7 +3,9 @@ package com.soloerp.pos;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.IOException;
 import java.net.CookieManager;
+import java.net.InetSocketAddress;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -18,8 +20,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Pattern;
 
+import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
@@ -41,6 +46,7 @@ class PosErpSmokeTests {
     private final JsonMapper json = new JsonMapper();
     private final List<Process> processes = new ArrayList<>();
     private MySQLContainer shopDatabase;
+    private ErpResponseLoss erpLink;
 
     @TempDir
     Path tmp;
@@ -62,6 +68,9 @@ class PosErpSmokeTests {
                 }
             }
         } finally {
+            if (erpLink != null) {
+                erpLink.close();
+            }
             if (shopDatabase != null) {
                 shopDatabase.stop();
             }
@@ -81,8 +90,9 @@ class PosErpSmokeTests {
         var erpDb = jdbc(ERP_DB);
         var hash = erpDb.sql("SELECT password_hash FROM user_account WHERE login_id='fixture-admin'").query(String.class).single();
         seedErp(erpDb, hash);
+        erpLink = new ErpResponseLoss(erp.base());
         var pos = start("pos", Path.of("build/libs/app.jar"), POS_DB, Map.of(
-                "SPRING_PROFILES_ACTIVE", "", "ERP_API_URL", erp.base().toString(), "ERP_POS_CLIENT_ID", "smoke-pos",
+                "SPRING_PROFILES_ACTIVE", "", "ERP_API_URL", erpLink.address().toString(), "ERP_POS_CLIENT_ID", "smoke-pos",
                 "ERP_POS_CLIENT_SECRET", SECRET, "POS_SESSION_COOKIE_SECURE", "false"));
         var posDb = jdbc(POS_DB);
         seedPos(posDb, hash);
@@ -98,9 +108,36 @@ class PosErpSmokeTests {
                 """);
         String salePath = "/api/v1/sales/" + sale.path("saleId").asString();
         assertEquals(List.of(15, 2, 0), stock(erpDb, "SMOKE-STORE"));
-        call(pos, "POST", salePath + "/payments", 201, posCsrf, "pay-key", """
+        String paymentPath = salePath + "/payments";
+        String paymentRequest = """
                 {"clientPaymentId":"SMOKE-PAYMENT"}
-                """);
+                """;
+        var paid = call(pos, "POST", paymentPath, 201, posCsrf, "pay-key", paymentRequest);
+
+        // ERP 커밋은 성공했지만 POS는 확정 응답을 받지 못해 영수증을 보류한다.
+        assertEquals(201, erpLink.lostStatus.get());
+        assertEquals("PENDING_ERP", call(pos, "GET", salePath, 200, null, null, null).path("status").asString());
+        assertEquals("STATE_CONFLICT", call(pos, "GET", salePath + "/receipt", 409, null, null, null).path("code").asString());
+        assertEquals(List.of(13, 0, 0), stock(erpDb, "SMOKE-STORE"));
+
+        // POS 실제 재시도 스케줄러는 기존 거래를 조회해 영수증을 복원한다.
+        var recoveryDeadline = System.nanoTime() + Duration.ofSeconds(20).toNanos();
+        String status;
+        do {
+            status = posDb.sql("SELECT status FROM sales WHERE external_transaction_id='SMOKE-SALE'")
+                    .query(String.class).single();
+            if ("COMPLETED".equals(status)) {
+                break;
+            }
+            Thread.sleep(150);
+        } while (System.nanoTime() < recoveryDeadline);
+        assertEquals("COMPLETED", status);
+        assertEquals(1, erpLink.lookups.get());
+        assertEquals(paid, call(pos, "POST", paymentPath, 201, posCsrf, "pay-key", paymentRequest));
+        assertEquals(1, erpLink.confirmations.get());
+        assertEquals(1, posDb.sql("SELECT COUNT(*) FROM payment").query(Integer.class).single());
+        assertEquals(1, erpDb.sql("SELECT COUNT(*) FROM inventory_history WHERE event_type='POS_SALE_CONSUMED'")
+                .query(Integer.class).single());
         var receipt = call(pos, "GET", salePath + "/receipt", 200, null, null, null);
         assertEquals("40000", receipt.path("paidAmount").asString());
         assertEquals(List.of(13, 0, 0), stock(erpDb, "SMOKE-STORE"));
@@ -171,6 +208,69 @@ class PosErpSmokeTests {
         assertEquals(1, erpDb.sql("UPDATE product SET active=FALSE WHERE id=:id").param("id", Long.parseLong(id)).update());
         assertEquals(0, call(shop, "GET", listPath, 200, null, null, null).path("items").size());
         assertEquals("NOT_FOUND", call(shop, "GET", itemPath, 404, null, null, null).path("code").asString());
+    }
+
+    // 실제 ERP의 첫 판매 확정 응답만 전달하지 않는 로컬 테스트 중계다.
+    private static final class ErpResponseLoss implements AutoCloseable {
+        private static final String SALES = "/api/v1/sales";
+        private static final List<String> REQUEST_HEADERS = List.of("Authorization", "Content-Type", "Accept", "Idempotency-Key");
+        private static final List<String> RESPONSE_HEADERS = List.of("Content-Type", "X-Trace-Id");
+        private final HttpClient client = HttpClient.newHttpClient();
+        private final HttpServer server;
+        private final URI erp;
+        private final AtomicInteger confirmations = new AtomicInteger();
+        private final AtomicInteger lookups = new AtomicInteger();
+        private final AtomicInteger lostStatus = new AtomicInteger();
+
+        ErpResponseLoss(URI erp) throws IOException {
+            this.erp = erp;
+            server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+            server.createContext("/", this::forward);
+            server.start();
+        }
+
+        URI address() {
+            return URI.create("http://127.0.0.1:" + server.getAddress().getPort());
+        }
+
+        private void forward(HttpExchange exchange) throws IOException {
+            try (exchange) {
+                var incoming = exchange.getRequestURI();
+                String method = exchange.getRequestMethod();
+                boolean confirm = SALES.equals(incoming.getPath()) && "POST".equals(method);
+                boolean lookup = SALES.equals(incoming.getPath()) && "GET".equals(method);
+                byte[] body = exchange.getRequestBody().readAllBytes();
+                var request = HttpRequest.newBuilder(URI.create(erp.toString() + incoming.toASCIIString()))
+                        .timeout(Duration.ofSeconds(10)).method(method, body.length == 0
+                                ? HttpRequest.BodyPublishers.noBody() : HttpRequest.BodyPublishers.ofByteArray(body));
+                for (String name : REQUEST_HEADERS) {
+                    for (String value : exchange.getRequestHeaders().getOrDefault(name, List.of())) {
+                        request.header(name, value);
+                    }
+                }
+                var response = client.send(request.build(), HttpResponse.BodyHandlers.ofByteArray());
+                if (confirm && confirmations.incrementAndGet() == 1 && response.statusCode() == 201) {
+                    lostStatus.set(response.statusCode());
+                    return;
+                }
+                if (lookup) {
+                    lookups.incrementAndGet();
+                }
+                for (String name : RESPONSE_HEADERS) {
+                    response.headers().firstValue(name).ifPresent(value -> exchange.getResponseHeaders().set(name, value));
+                }
+                exchange.sendResponseHeaders(response.statusCode(), response.body().length == 0 ? -1 : response.body().length);
+                exchange.getResponseBody().write(response.body());
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
+
+        @Override
+        public void close() {
+            server.stop(0);
+            client.close();
+        }
     }
 
     private Site start(String name, Path jar, MySQLContainer database, Map<String, String> config) throws Exception {
