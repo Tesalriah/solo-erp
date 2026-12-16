@@ -8,6 +8,7 @@ import java.util.function.Function;
 import java.util.stream.Collectors;
 
 import com.soloerp.erp.catalog.dto.CatalogInput;
+import com.soloerp.erp.audit.repository.AuditLog;
 import com.soloerp.erp.catalog.dto.CatalogInput.Search;
 import com.soloerp.erp.catalog.dto.CatalogResponse.Page;
 import com.soloerp.erp.idempotency.repository.OperationMemos;
@@ -33,24 +34,26 @@ public class ChannelRefunds {
     private final InventoryWrites writes;
     private final OperationMemos memos;
     private final ObjectMapper json;
+    private final AuditLog audit;
 
     ChannelRefunds(ReturnRepository returns, RefundRepository refunds, InventoryWrites writes,
-                   OperationMemos memos, ObjectMapper json) {
+                   OperationMemos memos, ObjectMapper json, AuditLog audit) {
         this.returns = returns;
         this.refunds = refunds;
         this.writes = writes;
         this.memos = memos;
         this.json = json;
+        this.audit = audit;
     }
 
-    public IntegratedRefund confirm(Jwt client, String returnId, String headerKey, RefundConfirmation input) {
+    public IntegratedRefund confirm(Jwt client, String returnId, String headerKey, RefundConfirmation input, String traceId) {
         var source = ChannelAccess.requireSalesChannel(client);
         var key = InventoryWrites.key(headerKey);
         long id = ChannelReturns.identifier(returnId);
-        return writes.transact(() -> confirm(client, source, id, key, input));
+        return writes.transact(() -> confirm(client, source, id, key, input, traceId));
     }
 
-    private IntegratedRefund confirm(Jwt client, String source, long id, String key, RefundConfirmation input) {
+    private IntegratedRefund confirm(Jwt client, String source, long id, String key, RefundConfirmation input, String traceId) {
         var requested = visible(client, source, id);
         // 같은 원판매의 다른 반품까지 직렬화하여 완료 환불액을 같은 기준으로 누적한다.
         var sale = returns.lockSale(source, requested.externalTransactionId()).orElseThrow(ChannelRefunds::missing);
@@ -89,7 +92,10 @@ public class ChannelRefunds {
         }
         // 검수 때 기록된 재고는 건드리지 않고 완료 환불과 반품 상태만 갱신한다.
         refunds.updateReturn(id, refunds.hasOutstanding(id) ? "REFUND_PENDING" : "REFUNDED");
-        return remember(source, key, refunds.details(List.of(saved)).getFirst());
+        var result = refunds.details(List.of(saved)).getFirst();
+        // 환불을 처음 등록한 요청만 완료 환불 참조와 추적 ID를 기록한다.
+        audit.recordSuccess("SERVICE_CLIENT", client.getSubject(), CONFIRM, "REFUND", result.refundId(), traceId);
+        return remember(source, key, result);
     }
 
     @Transactional(readOnly = true)

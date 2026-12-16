@@ -9,6 +9,7 @@ import java.util.stream.Collectors;
 
 import com.soloerp.erp.idempotency.repository.OperationMemos;
 import com.soloerp.erp.catalog.dto.CatalogInput;
+import com.soloerp.erp.audit.repository.AuditLog;
 import com.soloerp.erp.catalog.dto.CatalogInput.Search;
 import com.soloerp.erp.catalog.dto.CatalogResponse.Page;
 import com.soloerp.erp.integrationauth.security.ChannelAccess;
@@ -38,28 +39,31 @@ public class ChannelSales {
     private final SaleRepository sales;
     private final OperationMemos memos;
     private final StockHistoryRepository history;
+    private final AuditLog audit;
     private final ReservationRepository reservations;
     private final InventoryWrites writes;
     private final ObjectMapper json;
 
-    ChannelSales(SaleRepository sales, ReservationRepository reservations, InventoryWrites writes, ObjectMapper json, OperationMemos memos, StockHistoryRepository history) {
+    ChannelSales(SaleRepository sales, ReservationRepository reservations, InventoryWrites writes, ObjectMapper json,
+                 OperationMemos memos, StockHistoryRepository history, AuditLog audit) {
         this.sales = sales;
         this.memos = memos;
         this.history = history;
+        this.audit = audit;
         this.reservations = reservations;
         this.writes = writes;
         this.json = json;
     }
 
-    public IntegratedSale confirm(Jwt channel, String headerKey, SaleConfirm input) {
+    public IntegratedSale confirm(Jwt channel, String headerKey, SaleConfirm input, String traceId) {
         String source = ChannelAccess.requireSalesChannel(channel);
         String location = ChannelAccess.requireLocation(channel, input.locationId());
         var normalized = new SaleConfirm(input.externalTransactionId(), input.reservationId(), location,
                 input.paymentId(), input.paidAt(), input.items());
-        return writes.transact(() -> confirm(source, InventoryWrites.key(headerKey), normalized));
+        return writes.transact(() -> confirm(channel.getSubject(), source, InventoryWrites.key(headerKey), normalized, traceId));
     }
 
-    private IntegratedSale confirm(String source, String key, SaleConfirm input) {
+    private IntegratedSale confirm(String actor, String source, String key, SaleConfirm input, String traceId) {
         String hash = writes.hash(input);
         var memo = memos.lockMemo(source, CONFIRM, key, hash);
         InventoryWrites.verifyHash(hash, memo.hash());
@@ -113,6 +117,8 @@ public class ChannelSales {
         } else {
             reservations.settle(reservation.id(), "CONFIRMED", now);
         }
+        // 새로 확정된 판매만 재고·매출과 같은 트랜잭션에 감사 기록을 남긴다.
+        audit.recordSuccess("SERVICE_CLIENT", actor, CONFIRM, "SALE", code, traceId);
         return complete(source, key, sale);
     }
 

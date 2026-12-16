@@ -51,8 +51,9 @@ public class SaleController {
     public IntegratedSale confirm(@RequestHeader(name = "Idempotency-Key", required = false) String key,
                                   @RequestBody JsonNode body, @AuthenticationPrincipal Jwt client, HttpServletResponse response) {
         var input = SaleConfirm.from(body);
+        String traceId = response.getHeader(TraceIdFilter.TRACE_HEADER);
         return attempts.track(client, Operation.SALE_CONFIRM, input.externalTransactionId(),
-                response.getHeader(TraceIdFilter.TRACE_HEADER), () -> sales.confirm(client, key, input));
+                traceId, () -> sales.confirm(client, key, input, traceId));
     }
 
     // 응답을 잃은 채널은 원거래 식별자로 ERP 판매 확정 결과를 복원할 수 있다.
