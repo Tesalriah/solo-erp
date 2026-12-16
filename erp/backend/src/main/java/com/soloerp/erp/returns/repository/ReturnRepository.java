@@ -7,6 +7,9 @@ import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Optional;
+import java.util.stream.Collectors;
+
+import com.soloerp.erp.catalog.dto.CatalogInput.Search;
 
 import com.soloerp.erp.returns.dto.IntegratedReturn;
 import com.soloerp.erp.returns.dto.ReturnRequest;
@@ -83,15 +86,76 @@ public class ReturnRepository {
                 .query(ReturnRepository::row).optional();
     }
 
-    public IntegratedReturn detail(Row row) {
-        var items = jdbc.sql("""
-                SELECT s.external_item_id, i.requested_quantity, i.normal_quantity, i.defective_quantity
+    public List<Row> staffList(long location, String source, String status, Search page) {
+        return jdbc.sql(RETURN + """
+                WHERE r.location_id = :location AND (:source IS NULL OR r.source_system = :source)
+                    AND (:status IS NULL OR r.status = :status)
+                ORDER BY r.requested_at DESC, r.id DESC LIMIT :limit OFFSET :offset
+                """).param("location", location).param("source", source, java.sql.Types.VARCHAR)
+                .param("status", status, java.sql.Types.VARCHAR).param("limit", page.size() + 1).param("offset", page.offset())
+                .query(ReturnRepository::row).list();
+    }
+
+    public Optional<Row> staffReturn(long location, long id, boolean lock) {
+        return jdbc.sql(RETURN + " WHERE r.location_id = :location AND r.id = :id" + (lock ? " FOR UPDATE OF r" : ""))
+                .param("location", location).param("id", id).query(ReturnRepository::row).optional();
+    }
+
+    public List<Target> inspectionTargets(long id) {
+        return jdbc.sql("""
+                SELECT i.id, s.product_variant_id, s.external_item_id, i.requested_quantity
                 FROM sales_return_item i JOIN sales_item s ON s.id = i.sales_item_id
-                WHERE i.sales_return_id = :id ORDER BY s.external_item_id
-                """).param("id", row.id()).query((line, index) -> new IntegratedReturn.Line(
-                        line.getString(1), line.getInt(2), line.getInt(3), line.getInt(4))).list();
-        return new IntegratedReturn("RET-" + row.id(), row.externalReturnId(), row.externalTransactionId(),
-                row.source(), row.location(), row.status(), row.requestedAt(), row.inspectedAt(), items);
+                WHERE i.sales_return_id = :id ORDER BY s.product_variant_id, i.id
+                """).param("id", id).query((row, index) -> new Target(
+                        row.getLong(1), row.getLong(2), row.getString(3), row.getInt(4))).list();
+    }
+
+    public void inspectLine(long returnItem, int normal, int defective) {
+        jdbc.sql("""
+                UPDATE sales_return_item SET normal_quantity = :normal, defective_quantity = :defective WHERE id = :id
+                """).param("id", returnItem).param("normal", normal).param("defective", defective).update();
+    }
+
+    public Optional<String> inspectionHash(long id) {
+        return jdbc.sql("SELECT inspection_hash FROM sales_return WHERE id = :id AND inspection_hash IS NOT NULL")
+                .param("id", id).query(String.class).optional();
+    }
+
+    public void finishInspection(long id, long employee, String note, String hash, String status) {
+        jdbc.sql("""
+                UPDATE sales_return SET inspected_by_employee_id = :employee, inspected_at = UTC_TIMESTAMP(6),
+                    inspection_note = :note, inspection_hash = :hash, status = :status
+                WHERE id = :id
+                """).param("id", id).param("employee", employee).param("note", note, java.sql.Types.VARCHAR)
+                .param("hash", hash).param("status", status).update();
+    }
+
+    public IntegratedReturn detail(Row row) {
+        return details(List.of(row)).getFirst();
+    }
+
+    // 한 페이지의 반품 품목을 모아 읽어 목록에서 품목 조회를 반복하지 않는다.
+    public List<IntegratedReturn> details(List<Row> rows) {
+        if (rows.isEmpty()) {
+            return List.of();
+        }
+        var items = jdbc.sql("""
+                SELECT i.sales_return_id, s.external_item_id, i.requested_quantity, i.normal_quantity, i.defective_quantity
+                FROM sales_return_item i JOIN sales_item s ON s.id = i.sales_item_id
+                WHERE i.sales_return_id IN (:ids) ORDER BY s.external_item_id
+                """).param("ids", rows.stream().map(Row::id).toList()).query((line, index) -> new DetailItem(
+                        line.getLong(1), new IntegratedReturn.Line(line.getString(2), line.getInt(3),
+                                line.getInt(4), line.getInt(5)))).list().stream()
+                .collect(Collectors.groupingBy(DetailItem::returnId, Collectors.mapping(DetailItem::detail, Collectors.toList())));
+        return rows.stream().map(row -> new IntegratedReturn("RET-" + row.id(), row.externalReturnId(), row.externalTransactionId(),
+                row.source(), row.location(), row.status(), row.requestedAt(), row.inspectedAt(),
+                items.getOrDefault(row.id(), List.of()))).toList();
+    }
+
+    public record Target(long returnItemId, long variantId, String externalItemId, int requestedQuantity) {
+    }
+
+    private record DetailItem(long returnId, IntegratedReturn.Line detail) {
     }
 
     private static Row row(ResultSet row, int index) throws SQLException {
