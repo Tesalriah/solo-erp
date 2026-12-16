@@ -9,6 +9,11 @@ import com.soloerp.erp.reservation.service.ChannelReservations;
 import io.swagger.v3.oas.annotations.media.Content;
 import io.swagger.v3.oas.annotations.media.Schema;
 
+import com.soloerp.erp.integrationops.service.ChannelAttempts;
+import com.soloerp.erp.integrationops.service.ChannelAttempts.Operation;
+import com.soloerp.erp.web.TraceIdFilter;
+
+import jakarta.servlet.http.HttpServletResponse;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.security.access.prepost.PreAuthorize;
@@ -32,9 +37,11 @@ import tools.jackson.databind.JsonNode;
 public class ReservationController {
     private static final String IDEMPOTENCY_KEY = "Idempotency-Key";
     private final ChannelReservations reservations;
+    private final ChannelAttempts attempts;
 
-    ReservationController(ChannelReservations reservations) {
+    ReservationController(ChannelReservations reservations, ChannelAttempts attempts) {
         this.reservations = reservations;
+        this.attempts = attempts;
     }
 
     // 같은 요청의 재전송은 이미 확보한 수량을 다시 변경하지 않는다.
@@ -44,8 +51,10 @@ public class ReservationController {
     @io.swagger.v3.oas.annotations.parameters.RequestBody(required = true,
             content = @Content(schema = @Schema(implementation = ReservationRequest.class)))
     public ReservationResponse create(@RequestHeader(name = IDEMPOTENCY_KEY, required = false) String key,
-                                      @RequestBody JsonNode body, @AuthenticationPrincipal Jwt client) {
-        return reservations.create(client, key, ReservationRequest.from(body));
+                                      @RequestBody JsonNode body, @AuthenticationPrincipal Jwt client, HttpServletResponse response) {
+        var input = ReservationRequest.from(body);
+        return attempts.track(client, Operation.RESERVATION_CREATE, input.externalTransactionId(),
+                response.getHeader(TraceIdFilter.TRACE_HEADER), () -> reservations.create(client, key, input));
     }
 
     // 응답 유실 시 채널 원거래와 선택한 예약 요청 ID로 결과를 조회한다.

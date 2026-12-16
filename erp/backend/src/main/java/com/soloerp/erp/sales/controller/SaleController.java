@@ -9,6 +9,11 @@ import com.soloerp.erp.sales.service.ChannelSales;
 import io.swagger.v3.oas.annotations.media.Content;
 import io.swagger.v3.oas.annotations.media.Schema;
 
+import com.soloerp.erp.integrationops.service.ChannelAttempts;
+import com.soloerp.erp.integrationops.service.ChannelAttempts.Operation;
+import com.soloerp.erp.web.TraceIdFilter;
+
+import jakarta.servlet.http.HttpServletResponse;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.security.access.prepost.PreAuthorize;
@@ -30,9 +35,11 @@ import tools.jackson.databind.JsonNode;
 @RequestMapping(path = "/api/v1/sales", produces = MediaType.APPLICATION_JSON_VALUE)
 public class SaleController {
     private final ChannelSales sales;
+    private final ChannelAttempts attempts;
 
-    SaleController(ChannelSales sales) {
+    SaleController(ChannelSales sales, ChannelAttempts attempts) {
         this.sales = sales;
+        this.attempts = attempts;
     }
 
     // 채널 결제를 유효 예약에 연결하고, POS는 같은 트랜잭션에서 예약 수량을 소비한다.
@@ -42,8 +49,10 @@ public class SaleController {
     @io.swagger.v3.oas.annotations.parameters.RequestBody(required = true,
             content = @Content(schema = @Schema(implementation = SaleConfirm.class)))
     public IntegratedSale confirm(@RequestHeader(name = "Idempotency-Key", required = false) String key,
-                                  @RequestBody JsonNode body, @AuthenticationPrincipal Jwt client) {
-        return sales.confirm(client, key, SaleConfirm.from(body));
+                                  @RequestBody JsonNode body, @AuthenticationPrincipal Jwt client, HttpServletResponse response) {
+        var input = SaleConfirm.from(body);
+        return attempts.track(client, Operation.SALE_CONFIRM, input.externalTransactionId(),
+                response.getHeader(TraceIdFilter.TRACE_HEADER), () -> sales.confirm(client, key, input));
     }
 
     // 응답을 잃은 채널은 원거래 식별자로 ERP 판매 확정 결과를 복원할 수 있다.

@@ -5,6 +5,11 @@ import com.soloerp.erp.catalog.dto.CatalogResponse.Page;
 import com.soloerp.erp.returns.dto.IntegratedReturn;
 import com.soloerp.erp.returns.dto.ReturnRequest;
 import com.soloerp.erp.returns.service.ChannelReturns;
+import com.soloerp.erp.integrationops.service.ChannelAttempts;
+import com.soloerp.erp.integrationops.service.ChannelAttempts.Operation;
+import com.soloerp.erp.web.TraceIdFilter;
+
+import jakarta.servlet.http.HttpServletResponse;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.security.access.prepost.PreAuthorize;
@@ -26,9 +31,11 @@ import tools.jackson.databind.JsonNode;
 @RequestMapping(path = "/api/v1/returns", produces = MediaType.APPLICATION_JSON_VALUE)
 public class ChannelReturnController {
     private final ChannelReturns returns;
+    private final ChannelAttempts attempts;
 
-    ChannelReturnController(ChannelReturns returns) {
+    ChannelReturnController(ChannelReturns returns, ChannelAttempts attempts) {
         this.returns = returns;
+        this.attempts = attempts;
     }
 
     // 반품 최초 접수는 검수와 분리하며 재고 수량을 변경하지 않는다.
@@ -37,8 +44,10 @@ public class ChannelReturnController {
     @PreAuthorize("hasAuthority('SCOPE_returns:write')")
     public IntegratedReturn create(@AuthenticationPrincipal Jwt client,
                                    @RequestHeader(name = "Idempotency-Key", required = false) String key,
-                                   @RequestBody JsonNode body) {
-        return returns.create(client, key, ReturnRequest.from(body));
+                                   @RequestBody JsonNode body, HttpServletResponse response) {
+        var input = ReturnRequest.from(body);
+        return attempts.track(client, Operation.RETURN_CREATE, input.externalTransactionId(),
+                response.getHeader(TraceIdFilter.TRACE_HEADER), () -> returns.create(client, key, input));
     }
 
     // 호출 채널의 반품 키로 이미 접수된 거래를 복원한다.

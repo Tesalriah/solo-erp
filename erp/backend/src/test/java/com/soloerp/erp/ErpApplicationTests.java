@@ -2603,6 +2603,87 @@ class ErpApplicationTests {
         }
     }
 
+    // 예약·판매·반품 실제 요청의 상태와 추적 ID를 운영자에게만 제공한다.
+    @Test
+    void recordsAndFiltersChannelAttemptsWithoutStoringSecrets(
+            @Autowired com.soloerp.erp.integrationops.repository.IntegrationLog log) throws Exception {
+        jdbc.sql("INSERT INTO location (code,name,type) VALUES ('ATTEMPT-STORE','연동 시험 매장','STORE')").update();
+        jdbc.sql("INSERT INTO category (code,name) VALUES ('ATTEMPT-CAT','연동 시험 분류')").update();
+        jdbc.sql("INSERT INTO product (name,category_id) SELECT '연동 시험 상품',id FROM category WHERE code='ATTEMPT-CAT'").update();
+        jdbc.sql("""
+                INSERT INTO product_variant (product_id,sku_code,color,size,purchase_cost,base_price)
+                SELECT id,'ATTEMPT-SKU','네이비','M',1000,2000 FROM product WHERE name='연동 시험 상품'
+                """).update();
+        jdbc.sql("""
+                INSERT INTO inventory (product_variant_id,location_id,on_hand_quantity)
+                SELECT v.id,l.id,0 FROM product_variant v CROSS JOIN location l
+                WHERE v.sku_code='ATTEMPT-SKU' AND l.code='ATTEMPT-STORE'
+                """).update();
+        jdbc.sql("""
+                INSERT INTO integration_client (client_id,secret_hash,source_system) VALUES ('attempt-pos','hidden-client-hash','POS')
+                """).update();
+        var token = serviceJwtTokens.issue("attempt-pos", List.of("reservations:write", "sales:write", "returns:write"),
+                List.of("ATTEMPT-STORE"), "POS");
+        String history = "/api/v1/integration-attempts";
+        String transaction = "ATTEMPT-TX";
+        String placement = "/api/v1/inventory-reservations";
+        var reservation = Map.of("reservationRequestId", "ATTEMPT-RQ", "externalTransactionId", transaction,
+                "locationId", "ATTEMPT-STORE", "items", List.of(Map.of("skuId", "ATTEMPT-SKU", "quantity", 2)));
+        try (var http = HttpClient.newHttpClient(); var admin = new Browser(); var operator = new Browser()) {
+            String csrf = loginAdmin(admin);
+            String role = jdbc.sql("SELECT CAST(id AS CHAR) FROM `role` WHERE code='INTEGRATION_OPERATOR'")
+                    .query(String.class).single();
+            transferEmployee(admin, csrf, operator, "attempt-operator", "ATTEMPT-STORE", List.of(role));
+            assertError(admin.send("GET", history, null, null), 403, "FORBIDDEN");
+
+            var rejected = reservationRequest(http, "POST", placement, token, "fixture-do-not-log", reservation);
+            assertError(rejected, 409, "INSUFFICIENT_STOCK");
+            String trace = rejected.headers().firstValue("X-Trace-Id").orElseThrow();
+            jdbc.sql("""
+                    UPDATE inventory i JOIN product_variant v ON v.id=i.product_variant_id
+                    SET i.on_hand_quantity=9 WHERE v.sku_code='ATTEMPT-SKU'
+                    """).update();
+            var reserved = reservationRequest(http, "POST", placement, token, "fixture-do-not-log", reservation);
+            assertThat(reserved.statusCode()).isEqualTo(201);
+            var sale = reservationRequest(http, "POST", "/api/v1/sales", token, "attempt-sale-key",
+                    saleRequest(transaction, body(reserved).path("reservationId").asString(), "ATTEMPT-STORE",
+                            List.of(saleLine("ATTEMPT-LINE", "ATTEMPT-SKU", 2))));
+            assertThat(sale.statusCode()).isEqualTo(201);
+            var returned = reservationRequest(http, "POST", "/api/v1/returns", token, "attempt-return-key",
+                    Map.of("externalReturnId", "ATTEMPT-RET", "externalTransactionId", transaction,
+                            "requestedAt", body(sale).path("confirmedAt").asString(), "items",
+                            List.of(Map.of("externalItemId", "ATTEMPT-LINE", "quantity", 1))));
+            assertThat(returned.statusCode()).isEqualTo(201);
+
+            var attempts = operator.send("GET", history + "?transactionId=" + transaction, null, null);
+            assertThat(attempts.statusCode()).isEqualTo(200);
+            assertThat(body(attempts).path("items").size()).isEqualTo(4);
+            assertThat(attempts.body()).doesNotContain(token, "hidden-client-hash", "fixture-do-not-log");
+            var failed = body(operator.send("GET", history + "?traceId=" + trace + "&status=REQUIRES_REVIEW",
+                    null, null)).path("items").get(0);
+            assertThat(failed.path("attemptCount").asInt()).isEqualTo(1);
+            assertThat(body(operator.send("GET", history + "/" + failed.path("id").asString(), null, null))).isEqualTo(failed);
+            var success = body(operator.send("GET", history + "?transactionId=" + transaction + "&status=SUCCEEDED",
+                    null, null)).path("items");
+            for (var item : success) {
+                assertThat(item.path("attemptCount").asInt()).isEqualTo(
+                        "RESERVATION_CREATE".equals(item.path("operation").asString()) ? 2 : 1);
+            }
+            assertError(operator.send("GET", history + "?from=2025-02-01T12:00:00Z&to=2025-02-01T00:00:00Z",
+                    null, null), 400, "VALIDATION_FAILED");
+
+            jdbc.sql("UPDATE integration_log SET occurred_at=UTC_TIMESTAMP(6)-INTERVAL 91 DAY WHERE trace_id=:trace")
+                    .param("trace", trace).update();
+            assertError(operator.send("GET", history + "/" + failed.path("id").asString(), null, null), 404, "NOT_FOUND");
+
+            log.purge();
+            assertThat(jdbc.sql("SELECT COUNT(*) FROM integration_log WHERE trace_id=:trace").param("trace", trace)
+                    .query(Long.class).single()).isZero();
+            assertThat(body(operator.send("GET", history + "?transactionId=" + transaction, null, null))
+                    .path("items").size()).isEqualTo(3);
+        }
+    }
+
     private HttpResponse<String> channelGet(HttpClient client, String path, String token) throws Exception {
         return client.send(HttpRequest.newBuilder(uri(path)).header("Authorization", "Bearer " + token).GET().build(),
                 HttpResponse.BodyHandlers.ofString());
