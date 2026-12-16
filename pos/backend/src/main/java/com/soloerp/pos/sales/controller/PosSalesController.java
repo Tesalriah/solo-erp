@@ -5,6 +5,8 @@ import com.soloerp.pos.sales.dto.PosSale;
 import com.soloerp.pos.sales.dto.PosSaleCreate;
 import com.soloerp.pos.sales.dto.PosSaleSearch;
 import com.soloerp.pos.sales.service.PosSaleCreation;
+import com.soloerp.pos.sales.service.PosSaleCancellation;
+import com.soloerp.pos.web.PosApiProblem;
 import com.soloerp.pos.sales.service.PosSales;
 
 import org.springframework.http.HttpStatus;
@@ -28,7 +30,10 @@ public class PosSalesController {
     private final PosSales sales;
     private final PosSaleCreation creation;
 
-    PosSalesController(PosSales sales, PosSaleCreation creation) {
+    private final PosSaleCancellation cancellation;
+
+    PosSalesController(PosSales sales, PosSaleCreation creation, PosSaleCancellation cancellation) {
+        this.cancellation = cancellation;
         this.creation = creation;
         this.sales = sales;
     }
@@ -40,6 +45,20 @@ public class PosSalesController {
                    @RequestHeader(name = "Idempotency-Key", required = false) String key,
                    @RequestBody JsonNode body) {
         return creation.create(staff.scope(), PosSaleCreate.key(key), PosSaleCreate.from(body));
+    }
+
+    // 결제 대기 판매를 취소하고 ERP 예약이 반환된 결과를 조회한다.
+    @PostMapping(path = "/{saleId}/cancellations", consumes = MediaType.APPLICATION_JSON_VALUE)
+    PosSale cancel(@AuthenticationPrincipal PosPrincipal staff, @PathVariable String saleId,
+                   @RequestHeader(name = "Idempotency-Key", required = false) String key, @RequestBody JsonNode body) {
+        if (!body.isObject() || body.size() > 1 || (!body.isEmpty() && !body.path("reason").isString())) {
+            throw PosApiProblem.INVALID_REQUEST.exception();
+        }
+        String reason = body.isEmpty() ? null : body.path("reason").asString();
+        if (reason != null && (reason.isEmpty() || reason.codePointCount(0, reason.length()) > 512)) {
+            throw PosApiProblem.INVALID_REQUEST.exception();
+        }
+        return cancellation.cancel(staff.scope(), PosSales.identifier(saleId), PosSaleCreate.key(key), reason);
     }
 
     // 로그인 매장의 판매를 거래 키·상태·생성 시각 조건으로 조회한다.
