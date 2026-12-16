@@ -23,20 +23,6 @@ public class PosPaymentRepository {
         this.jdbc = jdbc;
     }
 
-    // 같은 판매의 결제 및 취소 전이는 이 판매 행을 잠근 뒤 확인한다.
-    public Sale lockSale(long storeId, long saleId) {
-        return jdbc.sql("""
-                SELECT s.external_transaction_id, s.erp_reservation_id, s.status,
-                    (SELECT k.erp_location_code FROM sale_creation_key k WHERE k.sale_id = s.id LIMIT 1) AS reserved_location
-                FROM sales s WHERE s.id = :saleId AND s.store_id = :storeId
-                AND (s.erp_reservation_id IS NOT NULL
-                    OR NOT EXISTS (SELECT 1 FROM sale_creation_key k WHERE k.sale_id = s.id))
-                FOR UPDATE
-                """).param("saleId", saleId).param("storeId", storeId)
-                .query((row, index) -> new Sale(row.getString(1), row.getString(2), row.getString(3), row.getString(4)))
-                .optional().orElseThrow(PosApiProblem.SALE_NOT_FOUND::exception);
-    }
-
     public Optional<Payment> byKey(long storeId, String key) {
         return jdbc.sql(FIELDS + """
                 FROM payment_request_key k JOIN payment p ON p.id = k.payment_id
@@ -95,9 +81,6 @@ public class PosPaymentRepository {
                 row.getBigDecimal("amount").toPlainString(),
                 completedAt == null ? null : completedAt.toInstant(ZoneOffset.UTC));
         return new Payment(id, row.getLong("sales_id"), view);
-    }
-
-    public record Sale(String transactionId, String reservationId, String status, String reservationLocation) {
     }
 
     public record Payment(long id, long saleId, PosPayment view) {

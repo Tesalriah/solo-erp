@@ -11,6 +11,7 @@ import java.util.Optional;
 import com.soloerp.pos.sales.dto.PosSale;
 import com.soloerp.pos.sales.dto.PosSaleSearch;
 
+import com.soloerp.pos.web.PosApiProblem;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Repository;
 
@@ -54,6 +55,20 @@ public class PosSaleRepository {
                 .params(parameters).param("limit", search.size() + 1).param("offset", search.offset())).list();
     }
 
+    // 같은 판매의 결제 및 취소 전이는 이 판매 행을 잠근 뒤 확인한다.
+    public WriteSale lockForWrite(long storeId, long saleId) {
+        return jdbc.sql("""
+                SELECT s.external_transaction_id, s.erp_reservation_id, s.status,
+                    (SELECT k.erp_location_code FROM sale_creation_key k WHERE k.sale_id = s.id LIMIT 1) AS reserved_location
+                FROM sales s WHERE s.id = :saleId AND s.store_id = :storeId
+                AND (s.erp_reservation_id IS NOT NULL
+                    OR NOT EXISTS (SELECT 1 FROM sale_creation_key k WHERE k.sale_id = s.id))
+                FOR UPDATE
+                """).param("saleId", saleId).param("storeId", storeId)
+                .query((row, index) -> new WriteSale(row.getString(1), row.getString(2), row.getString(3), row.getString(4)))
+                .optional().orElseThrow(PosApiProblem.SALE_NOT_FOUND::exception);
+    }
+
     public Optional<SaleRow> detail(long storeId, long saleId) {
         return rows(jdbc.sql(STORE_SALES + " AND id = :saleId").param("storeId", storeId).param("saleId", saleId))
                 .optional();
@@ -93,6 +108,9 @@ public class PosSaleRepository {
             return new PosSale(Long.toString(id), clientSaleId, Long.toString(storeId), status, integrationStatus,
                     completedAt, lines);
         }
+    }
+
+    public record WriteSale(String transactionId, String reservationId, String status, String reservationLocation) {
     }
 
     public record LineRow(long saleId, PosSale.Line line) {

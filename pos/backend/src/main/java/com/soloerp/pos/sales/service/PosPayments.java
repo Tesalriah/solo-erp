@@ -59,7 +59,7 @@ public class PosPayments {
     }
 
     private Processed recordPayment(StoreScope store, long saleId, String key, String reference) {
-        var sale = payments.lockSale(store.storeId(), saleId);
+        var sale = repository.lockForWrite(store.storeId(), saleId);
         var prior = payments.byKey(store.storeId(), key);
         if (prior.isPresent()) {
             return replay(prior.get(), saleId, reference);

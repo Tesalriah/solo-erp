@@ -11,6 +11,7 @@ import com.fasterxml.jackson.annotation.JsonProperty;
 
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.HttpStatusCode;
 import org.springframework.http.MediaType;
 import org.springframework.http.client.JdkClientHttpRequestFactory;
 import org.springframework.stereotype.Component;
@@ -54,6 +55,13 @@ public class ErpClient {
                 .headers(headers -> headers.setBearerAuth(token.value())).header("Idempotency-Key", key)
                 .contentType(MediaType.APPLICATION_JSON).accept(MediaType.APPLICATION_JSON)
                 .body(input).retrieve().body(type));
+    }
+
+    // 예약 해제는 같은 취소 식별자를 ERP 멱등 키로 보낸다.
+    public HttpStatusCode delete(String scope, Function<UriBuilder, URI> uri, String key) {
+        return withToken(scope, token -> http.delete().uri(uri)
+                .headers(headers -> headers.setBearerAuth(token.value())).header("Idempotency-Key", key)
+                .retrieve().toBodilessEntity().getStatusCode());
     }
 
     private <T> T withToken(String scope, Function<CachedToken, T> call) {

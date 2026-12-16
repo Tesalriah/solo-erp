@@ -57,6 +57,26 @@ public class ErpReservationClient {
         return result.reservationId();
     }
 
+    // 응답 유실 뒤에도 기존 판매에 연결된 예약을 같은 키로 해제한다.
+    public void release(long saleId, String reservationId) {
+        String key = "pos-sale-cancel-" + saleId;
+        try {
+            var status = erp.delete("reservations:write", uri -> uri.pathSegment("api", "v1",
+                    "inventory-reservations", "{reservationId}").build(reservationId), key);
+            if (!HttpStatus.NO_CONTENT.equals(status)) {
+                throw PosApiProblem.ERP_UNAVAILABLE.exception();
+            }
+        } catch (RestClientException failure) {
+            var response = failure instanceof RestClientResponseException direct ? direct
+                    : failure.getCause() instanceof RestClientResponseException wrapped ? wrapped : null;
+            if (response != null && response.getStatusCode().is4xxClientError()
+                    && response.getStatusCode().value() != 408 && response.getStatusCode().value() != 429) {
+                throw PosApiProblem.SALE_STATE_CONFLICT.exception();
+            }
+            throw PosApiProblem.ERP_UNAVAILABLE.exception();
+        }
+    }
+
     private record Request(String reservationRequestId, String externalTransactionId, String locationId, List<Item> items) {
     }
 

@@ -60,6 +60,10 @@ class PosSessionIntegrationTests {
     private static final AtomicInteger RESERVATION_STATUS = new AtomicInteger(201);
     private static final AtomicInteger RESERVATION_CALLS = new AtomicInteger();
     private static final ConcurrentHashMap<String, String> ERP_RESERVATIONS = new ConcurrentHashMap<>();
+    private static final AtomicInteger RELEASE_STATUS = new AtomicInteger(204);
+    private static final AtomicInteger RELEASE_CALLS = new AtomicInteger();
+    private static final ConcurrentHashMap<String, String> RELEASED_RESERVATIONS = new ConcurrentHashMap<>();
+    private static volatile boolean loseReleaseResponse;
     private static final AtomicInteger SALE_POSTS = new AtomicInteger();
     private static final AtomicInteger SALE_LOOKUPS = new AtomicInteger();
     private static final AtomicInteger SALE_STATUS = new AtomicInteger(201);
@@ -158,6 +162,10 @@ class PosSessionIntegrationTests {
         RESERVATION_STATUS.set(201);
         RESERVATION_CALLS.set(0);
         ERP_RESERVATIONS.clear();
+        RELEASED_RESERVATIONS.clear();
+        RELEASE_STATUS.set(204);
+        RELEASE_CALLS.set(0);
+        loseReleaseResponse = false;
         SALE_POSTS.set(0);
         SALE_LOOKUPS.set(0);
         SALE_STATUS.set(201);
@@ -168,6 +176,10 @@ class PosSessionIntegrationTests {
     // 새 판매만 제거해 각 테스트가 같은 기준 판매 데이터로 시작하게 한다.
     @AfterEach
     void cleanCreatedSales() {
+        jdbc.sql("""
+                DELETE r FROM sale_cancellation_request r JOIN sales s ON s.id=r.sale_id
+                WHERE s.external_transaction_id LIKE 'CREATE-%'
+                """).update();
         jdbc.sql("DELETE FROM integration_outbox WHERE external_transaction_id LIKE 'CREATE-%'").update();
         jdbc.sql("""
                 DELETE k FROM payment_request_key k JOIN payment p ON p.id=k.payment_id JOIN sales s ON s.id=p.sales_id
@@ -571,6 +583,95 @@ class PosSessionIntegrationTests {
                 """).query(Long.class).single());
     }
 
+    // 취소는 자기 매장과 CSRF를 확인하고 반환을 한 번만 수행한다.
+    @Test
+    void cancelsUnpaidSaleAndReplaysTheSameCancellation() throws Exception {
+        var checkout = beginPayment("CREATE-CANCEL-ONE");
+        assertError(404, "NOT_FOUND", cancel(new Checkout(SALES + "/62", checkout.csrf()), "other-store", "{}"));
+        assertError(403, "CSRF_INVALID", cancel(new Checkout(checkout.path(), null), "cancel-one", "{}"));
+        assertError(400, "VALIDATION_FAILED", cancel(checkout, "cancel-one", "{\"reason\":null}"));
+        assertError(400, "VALIDATION_FAILED", cancel(checkout, "cancel-one", "{\"reason\":\"\",\"storeId\":20}"));
+        assertEquals(0, RELEASE_CALLS.get());
+        var closed = cancel(checkout, "cancel-one", "{\"reason\":\"고객 요청\"}");
+        assertEquals(200, closed.statusCode(), closed.body());
+        var result = json.readTree(closed.body());
+        assertEquals("CANCELLED", result.path("status").asString());
+        assertEquals("SUCCEEDED", result.path("integrationStatus").asString());
+        assertEquals(result, json.readTree(cancel(checkout, "cancel-one", "{\"reason\":\"고객 요청\"}").body()));
+        assertEquals(result, json.readTree(cancel(checkout, "cancel-alias", "{\"reason\":\"고객 요청\"}").body()));
+        assertError(409, "IDEMPOTENCY_CONFLICT", cancel(checkout, "cancel-one", "{\"reason\":\"다른 사유\"}"));
+        assertError(409, "STATE_CONFLICT", pay(checkout, "cancelled-pay", "PAY-CANCELLED"));
+        assertError(409, "STATE_CONFLICT", send("GET", checkout.path() + "/receipt", null, null));
+        assertEquals(1, RELEASE_CALLS.get());
+        assertEquals(1, RELEASED_RESERVATIONS.size());
+    }
+
+    // 예약 해제 응답을 잃으면 결제를 차단하고 같은 취소 키로 ERP 결과를 복구한다.
+    @Test
+    void resumesCancellationAfterLostReleaseResponseAndBlocksPayment() throws Exception {
+        var checkout = beginPayment("CREATE-CANCEL-LOST");
+        loseReleaseResponse = true;
+        assertError(503, "ERP_UNAVAILABLE", cancel(checkout, "cancel-lost", "{}"));
+        assertEquals(1, RELEASED_RESERVATIONS.size());
+        var pending = send("GET", checkout.path(), null, null);
+        assertEquals("CANCEL_PENDING", json.readTree(pending.body()).path("status").asString());
+        assertError(409, "STATE_CONFLICT", pay(checkout, "lost-cancel-pay", "PAY-LOST-CANCEL"));
+        loseReleaseResponse = false;
+        var second = cancel(checkout, "cancel-lost", "{}");
+        assertEquals(200, second.statusCode(), second.body());
+        assertEquals("CANCELLED", json.readTree(second.body()).path("status").asString());
+        assertEquals(2, RELEASE_CALLS.get());
+        assertEquals(1, RELEASED_RESERVATIONS.size());
+    }
+
+    // 결제가 판매 행을 먼저 변경한 경우와 ERP 해제가 거절된 경우를 확인한다.
+    @Test
+    void neverReleasesPaidSaleAndMarksPermanentErpRejectionForReview() throws Exception {
+        var paid = beginPayment("CREATE-CANCEL-PAID");
+        SALE_STATUS.set(503);
+        assertEquals(201, pay(paid, "paid-first", "PAY-BEFORE-CANCEL").statusCode());
+        assertError(409, "STATE_CONFLICT", cancel(paid, "paid-first-cancel", "{}"));
+        assertEquals(0, RELEASE_CALLS.get());
+        var rejected = beginPayment("CREATE-CANCEL-REJECT");
+        RELEASE_STATUS.set(409);
+        assertError(409, "STATE_CONFLICT", cancel(rejected, "cancel-reject", "{}"));
+        var current = json.readTree(send("GET", rejected.path(), null, null).body());
+        assertEquals("CANCEL_PENDING", current.path("status").asString());
+        assertEquals("REQUIRES_REVIEW", current.path("integrationStatus").asString());
+        assertTrue(RELEASED_RESERVATIONS.isEmpty());
+    }
+
+    // 결제와 취소를 동시에 요청해도 두 작업 중 한쪽만 성공한다.
+    @Test
+    void concurrentCancellationAndPaymentDoNotBothSucceed() throws Exception {
+        var checkout = beginPayment("CREATE-CANCEL-RACE");
+        try (var workers = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+            var release = workers.submit(() -> cancel(checkout, "cancel-race", "{}"));
+            var payment = workers.submit(() -> pay(checkout, "pay-race", "PAY-CANCEL-RACE"));
+            var a = release.get();
+            var b = payment.get();
+            if (a.statusCode() == 200) {
+                assertError(409, "STATE_CONFLICT", b);
+                assertEquals(1, RELEASED_RESERVATIONS.size());
+                assertTrue(ERP_SALES.isEmpty());
+            } else {
+                assertEquals(201, b.statusCode(), b.body());
+                assertError(409, "STATE_CONFLICT", a);
+                assertEquals(1, ERP_SALES.size());
+                assertTrue(RELEASED_RESERVATIONS.isEmpty());
+            }
+        }
+    }
+
+    private HttpResponse<String> cancel(Checkout checkout, String key, String body) throws Exception {
+        var req = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + checkout.path() + "/cancellations"))
+                .header("Idempotency-Key", key).header("Content-Type", "application/json");
+        if (checkout.csrf() != null) {
+            req.header("X-CSRF-Token", checkout.csrf());
+        }
+        return browser.send(req.POST(HttpRequest.BodyPublishers.ofString(body)).build(), HttpResponse.BodyHandlers.ofString());
+    }
+
     private void due(String transaction) {
         jdbc.sql("UPDATE integration_outbox SET next_attempt_at = UTC_TIMESTAMP(6) WHERE external_transaction_id = :id")
                 .param("id", transaction).update();
@@ -712,7 +813,39 @@ class PosSessionIntegrationTests {
                 """);
     }
 
+    private static void release(HttpExchange request) throws IOException {
+        RELEASE_CALLS.incrementAndGet();
+        String key = request.getRequestHeaders().getFirst("Idempotency-Key");
+        String path = request.getRequestURI().getPath();
+        String reservation = path.substring(path.lastIndexOf('/') + 1);
+        if (!"Bearer pos-reservation".equals(request.getRequestHeaders().getFirst("Authorization"))
+                || key == null || !key.startsWith("pos-sale-cancel-") || !ERP_RESERVATIONS.containsValue(reservation)) {
+            respond(request, 403, "{}");
+            return;
+        }
+        if (RELEASE_STATUS.get() != 204) {
+            respond(request, RELEASE_STATUS.get(), "{}");
+            return;
+        }
+        var existing = RELEASED_RESERVATIONS.putIfAbsent(reservation, key);
+        if (existing != null && !existing.equals(key)) {
+            respond(request, 409, "{}");
+            return;
+        }
+        if (loseReleaseResponse) {
+            respond(request, 503, "{}");
+            return;
+        }
+        try (request) {
+            request.sendResponseHeaders(204, -1);
+        }
+    }
+
     private static void reserve(HttpExchange request) throws IOException {
+        if ("DELETE".equals(request.getRequestMethod())) {
+            release(request);
+            return;
+        }
         RESERVATION_CALLS.incrementAndGet();
         var body = new tools.jackson.databind.json.JsonMapper().readTree(request.getRequestBody());
         String key = request.getRequestHeaders().getFirst("Idempotency-Key");
