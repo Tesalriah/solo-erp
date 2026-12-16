@@ -144,6 +144,9 @@ services:
       DB_HOST: shop-db
       DB_PORT: "3306"
       DB_PASSWORD: ${SHOP_DB_PASSWORD:?set SHOP_DB_PASSWORD in .env}
+      ERP_API_URL: http://erp-backend:8080
+      ERP_SHOP_CLIENT_ID: ${ERP_SHOP_CLIENT_ID:-}
+      ERP_SHOP_CLIENT_SECRET: ${ERP_SHOP_CLIENT_SECRET:-}
       SPRING_THREADS_VIRTUAL_ENABLED: ${SPRING_THREADS_VIRTUAL_ENABLED:-true}
     depends_on:
       shop-db:
