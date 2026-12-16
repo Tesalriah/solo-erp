@@ -2603,6 +2603,55 @@ class ErpApplicationTests {
         }
     }
 
+    // 실제 분류 변경의 추적 ID, 조회 권한과 1년 만료 경계를 검증한다.
+    @Test
+    void searchesRetainedAuditLogsWithDedicatedPermission(
+            @Autowired com.soloerp.erp.audit.repository.AuditLog audit) throws Exception {
+        String history = "/api/v1/audit-logs";
+        jdbc.sql("INSERT INTO location (code,name,type) VALUES ('AUDIT-WH','감사 시험 창고','WAREHOUSE')").update();
+        try (var admin = new Browser(); var manager = new Browser(); var reader = new Browser(); var guest = new Browser()) {
+            String adminToken = loginAdmin(admin);
+            String role = jdbc.sql("SELECT CAST(id AS CHAR) FROM `role` WHERE code='AUDIT_READER'")
+                    .query(String.class).single();
+            String readerId = transferEmployee(admin, adminToken, reader, "audit-reader", "AUDIT-WH", List.of(role));
+            var managerAccess = catalogManager(manager, "AUDIT-CATALOG-MANAGER");
+            var creation = write(manager, "POST", "/api/v1/admin/categories", managerAccess.token(),
+                    Map.of("code", "AUDIT-CAT", "name", "감사 조회 검증 분류"));
+            assertThat(creation.statusCode()).isEqualTo(201);
+            String trace = creation.headers().firstValue("X-Trace-Id").orElseThrow();
+            String target = body(creation).path("id").asString();
+            String query = history + "?traceId=" + trace + "&actorId=" + managerAccess.employeeId()
+                    + "&operation=CATEGORY_CREATE&targetId=" + target + "&size=1";
+
+            assertError(guest.send("GET", query, null, null), 401, "UNAUTHENTICATED");
+            assertError(admin.send("GET", query, null, null), 403, "FORBIDDEN");
+            var response = reader.send("GET", query, null, null);
+            assertThat(response.statusCode()).isEqualTo(200);
+            var entries = body(response).path("items");
+            assertThat(entries.size()).isOne();
+            assertThat(entries.get(0).path("traceId").asString()).isEqualTo(trace);
+            assertThat(entries.get(0).path("result").asString()).isEqualTo("SUCCESS");
+            assertThat(entries.get(0).path("occurredAt").asString()).endsWith("Z");
+            assertThat(response.body()).doesNotContain("reason", PASSWORD);
+            assertThat(body(response).path("hasNext").asBoolean()).isFalse();
+            assertError(reader.send("GET", history + "?from=2025-02-01T12:00:00Z&to=2025-02-01T00:00:00Z",
+                    null, null), 400, "VALIDATION_FAILED");
+
+            jdbc.sql("UPDATE audit_log SET occurred_at=UTC_TIMESTAMP(6)-INTERVAL 1 YEAR-INTERVAL 1 DAY WHERE trace_id=:trace")
+                    .param("trace", trace).update();
+            assertThat(body(reader.send("GET", query, null, null)).path("items").size()).isZero();
+            audit.purge();
+            assertThat(jdbc.sql("SELECT COUNT(*) FROM audit_log WHERE trace_id=:trace").param("trace", trace)
+                    .query(Long.class).single()).isZero();
+            assertThat(jdbc.sql("SELECT COUNT(*) FROM category WHERE code='AUDIT-CAT'").query(Long.class).single()).isOne();
+
+            assertThat(write(admin, "PUT", ADMIN_PATH + "/" + readerId + "/roles", adminToken,
+                    Map.of("roleIds", List.of())).statusCode()).isEqualTo(200);
+            assertError(reader.send("GET", history, null, null), 403, "FORBIDDEN");
+        }
+    }
+
+
     // 예약·판매·반품 실제 요청의 상태와 추적 ID를 운영자에게만 제공한다.
     @Test
     void recordsAndFiltersChannelAttemptsWithoutStoringSecrets(
