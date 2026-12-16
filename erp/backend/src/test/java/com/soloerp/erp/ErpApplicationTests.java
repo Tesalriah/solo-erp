@@ -2520,6 +2520,89 @@ class ErpApplicationTests {
                 """).update();
     }
 
+    // 이동 중 수량을 도착지에서만 세고 원장마다 다른 업무 상태를 장소별로 분리한다.
+    @Test
+    void aggregatesDashboardStockAndPendingWorkByAuthorizedLocation() throws Exception {
+        jdbc.sql("""
+                INSERT INTO location (code,name,type) VALUES
+                    ('DASH-FROM','대시보드 출발 매장','STORE'),('DASH-TO','대시보드 도착 매장','STORE')
+                """).update();
+        jdbc.sql("INSERT INTO category (code,name) VALUES ('DASH-CAT','대시보드 분류')").update();
+        jdbc.sql("INSERT INTO product (name,category_id) SELECT '대시보드 상품',id FROM category WHERE code='DASH-CAT'").update();
+        jdbc.sql("""
+                INSERT INTO product_variant (product_id,sku_code,color,size,purchase_cost,base_price)
+                SELECT id,'DASH-SKU','네이비','M',500,1000 FROM product WHERE name='대시보드 상품'
+                """).update();
+        jdbc.sql("""
+                INSERT INTO inventory (product_variant_id,location_id,on_hand_quantity,reserved_quantity,defective_quantity,safety_stock_quantity)
+                SELECT v.id,l.id,IF(l.code='DASH-FROM',10,25),IF(l.code='DASH-FROM',4,0),2,8
+                FROM product_variant v CROSS JOIN location l WHERE v.sku_code='DASH-SKU' AND l.code IN ('DASH-FROM','DASH-TO')
+                """).update();
+        jdbc.sql("""
+                INSERT INTO stock_transfer (transfer_number,source_location_id,destination_location_id,status,requested_at,requested_by_employee_id)
+                SELECT CONCAT('DASH-',kind.status),f.id,t.id,kind.status,UTC_TIMESTAMP(6),101
+                FROM location f CROSS JOIN location t CROSS JOIN (SELECT 'EXCEPTION' status UNION ALL SELECT 'REQUESTED') kind
+                WHERE f.code='DASH-FROM' AND t.code='DASH-TO'
+                """).update();
+        jdbc.sql("""
+                INSERT INTO stock_transfer_item (stock_transfer_id,product_variant_id,requested_quantity,shipped_quantity,
+                    received_quantity,approved_loss_quantity)
+                SELECT t.id,v.id,8,8,3,1 FROM stock_transfer t CROSS JOIN product_variant v
+                WHERE t.transfer_number='DASH-EXCEPTION' AND v.sku_code='DASH-SKU'
+                """).update();
+        jdbc.sql("""
+                INSERT INTO stock_count (location_id,status,recorded_at,requested_by_employee_id)
+                SELECT id,'ON_HOLD',UTC_TIMESTAMP(6),101 FROM location WHERE code='DASH-TO'
+                """).update();
+        jdbc.sql("""
+                INSERT INTO integration_client (client_id,secret_hash,source_system) VALUES ('dash-pos','fixture','POS')
+                """).update();
+        jdbc.sql("""
+                INSERT INTO inventory_reservation (reservation_code,source_system,external_transaction_id,location_id,status,created_at)
+                SELECT 'DASH-RSV','POS','DASH-TX',id,'ACTIVE',UTC_TIMESTAMP(6) FROM location WHERE code='DASH-FROM'
+                """).update();
+        jdbc.sql("""
+                INSERT INTO integration_log (integration_client_id,operation,transaction_id,trace_id,result,occurred_at)
+                SELECT c.id, a.operation,'DASH-TX',a.operation,a.result,UTC_TIMESTAMP(6) + INTERVAL a.sec SECOND
+                FROM integration_client c CROSS JOIN (
+                    SELECT 'SALE_CONFIRM' operation,'REQUIRES_REVIEW' result,0 sec
+                    UNION ALL SELECT 'RETURN_CREATE','RETRY_PENDING',0
+                    UNION ALL SELECT 'RETURN_CREATE','SUCCEEDED',1
+                ) a WHERE c.client_id='dash-pos'
+                """).update();
+        String path = "/api/v1/statistics/dashboard";
+        try (var admin = new Browser(); var worker = new Browser(); var restricted = new Browser()) {
+            String csrf = loginAdmin(admin);
+            String role = jdbc.sql("SELECT CAST(id AS CHAR) FROM `role` WHERE code='INVENTORY_OPERATOR'").query(String.class).single();
+            transferEmployee(admin, csrf, worker, "dashboard-inventory", "DASH-TO", List.of(role));
+            assertThat(login(restricted, csrf(restricted), "staff", PASSWORD).statusCode()).isEqualTo(200);
+            assertError(restricted.send("GET", path, null, null), 403, "FORBIDDEN");
+            assertError(worker.send("GET", path + "?locationId=DASH-FROM", null, null), 403, "FORBIDDEN");
+            assertError(admin.send("GET", path + "?locationId=DASH-UNKNOWN", null, null), 404, "NOT_FOUND");
+
+            var fromResponse = admin.send("GET", path + "?locationId=DASH-FROM", null, null);
+            assertThat(fromResponse.statusCode()).isEqualTo(200);
+            var from = body(fromResponse);
+            assertThat(from.path("onHandQuantity").asInt()).isEqualTo(10);
+            assertThat(from.path("reservedQuantity").asInt()).isEqualTo(4);
+            assertThat(from.path("inTransitQuantity").asInt()).isZero();
+            assertThat(from.path("defectiveQuantity").asInt()).isEqualTo(2);
+            assertThat(from.path("lowStockCount").asInt()).isEqualTo(1);
+            assertThat(from.path("pendingApprovalCount").asInt()).isEqualTo(1);
+            assertThat(from.path("openIntegrationIssueCount").asInt()).isEqualTo(1);
+
+            var to = body(worker.send("GET", path, null, null));
+            assertThat(to.path("onHandQuantity").asInt()).isEqualTo(25);
+            assertThat(to.path("inTransitQuantity").asInt()).isEqualTo(4);
+            assertThat(to.path("totalNormalQuantity").asInt()).isEqualTo(29);
+            assertThat(to.path("pendingApprovalCount").asInt()).isEqualTo(1);
+            assertThat(to.path("openIntegrationIssueCount").asInt()).isZero();
+            var all = body(admin.send("GET", path, null, null));
+            assertThat(all.path("totalNormalQuantity").asLong())
+                    .isEqualTo(all.path("onHandQuantity").asLong() + all.path("inTransitQuantity").asLong());
+        }
+    }
+
     private HttpResponse<String> channelGet(HttpClient client, String path, String token) throws Exception {
         return client.send(HttpRequest.newBuilder(uri(path)).header("Authorization", "Bearer " + token).GET().build(),
                 HttpResponse.BodyHandlers.ofString());
