@@ -40,6 +40,7 @@ class PosErpSmokeTests {
     private static final Pattern SERVER_PORT = Pattern.compile("Tomcat started on port ([0-9]+)");
     private final JsonMapper json = new JsonMapper();
     private final List<Process> processes = new ArrayList<>();
+    private MySQLContainer shopDatabase;
 
     @TempDir
     Path tmp;
@@ -52,11 +53,17 @@ class PosErpSmokeTests {
 
     @AfterEach
     void stopServices() throws InterruptedException {
-        for (var process : processes.reversed()) {
-            process.destroy();
-            if (!process.waitFor(8, TimeUnit.SECONDS)) {
-                process.destroyForcibly();
-                assertTrue(process.waitFor(8, TimeUnit.SECONDS), "테스트에서 실행한 JVM 종료");
+        try {
+            for (var process : processes.reversed()) {
+                process.destroy();
+                if (!process.waitFor(8, TimeUnit.SECONDS)) {
+                    process.destroyForcibly();
+                    assertTrue(process.waitFor(8, TimeUnit.SECONDS), "테스트에서 실행한 JVM 종료");
+                }
+            }
+        } finally {
+            if (shopDatabase != null) {
+                shopDatabase.stop();
             }
         }
     }
@@ -128,6 +135,42 @@ class PosErpSmokeTests {
                 SELECT COUNT(*) FROM inventory_history WHERE reference_id=:reference AND event_type='RETURN_INSPECT'
                 """).param("reference", erpReturn).query(Integer.class).single());
         assertEquals(1, posDb.sql("SELECT defective_quantity FROM sales_return_item").query(Integer.class).single());
+
+        String shopJar = System.getenv("SOLOERP_SHOP_SMOKE_JAR");
+        if (shopJar != null && !shopJar.isBlank()) {
+            verifyShopCatalog(erp, erpDb, hash, Path.of(shopJar), products.path("items").get(0));
+        }
+    }
+
+    // Shop도 같은 ERP에 실서비스 토큰으로 연결하고 현재 판매 상태에 따라 공개 응답이 바뀌는지 확인한다.
+    private void verifyShopCatalog(Site erp, JdbcClient erpDb, String hash, Path jar, JsonNode posProduct) throws Exception {
+        erpDb.sql("""
+                INSERT INTO integration_client (client_id,secret_hash,source_system) VALUES ('smoke-shop',:hash,'SHOP')
+                """).param("hash", hash).update();
+        erpDb.sql("""
+                INSERT INTO integration_client_scope (integration_client_id,scope)
+                SELECT id,'catalog:read' FROM integration_client WHERE client_id='smoke-shop'
+                """).update();
+
+        shopDatabase = new MySQLContainer("mysql:8.4").withDatabaseName("shop_e2e");
+        shopDatabase.start();
+        var shop = start("shop", jar, shopDatabase, Map.of(
+                "SPRING_PROFILES_ACTIVE", "", "ERP_API_URL", erp.base().toString(),
+                "ERP_SHOP_CLIENT_ID", "smoke-shop", "ERP_SHOP_CLIENT_SECRET", SECRET));
+
+        String category = posProduct.path("categoryId").asString();
+        String id = posProduct.path("productId").asString();
+        String listPath = "/api/v1/products?categoryId=" + category + "&q=TS-SMOKE";
+        String itemPath = "/api/v1/products/" + id;
+        var shopList = call(shop, "GET", listPath, 200, null, null, null);
+        assertEquals(1, shopList.path("items").size());
+        assertEquals(posProduct, shopList.path("items").get(0));
+        assertEquals(posProduct, call(shop, "GET", itemPath, 200, null, null, null));
+        assertEquals("20000", posProduct.path("skus").get(0).path("basePrice").asString());
+
+        assertEquals(1, erpDb.sql("UPDATE product SET active=FALSE WHERE id=:id").param("id", Long.parseLong(id)).update());
+        assertEquals(0, call(shop, "GET", listPath, 200, null, null, null).path("items").size());
+        assertEquals("NOT_FOUND", call(shop, "GET", itemPath, 404, null, null, null).path("code").asString());
     }
 
     private Site start(String name, Path jar, MySQLContainer database, Map<String, String> config) throws Exception {
