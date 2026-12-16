@@ -2280,6 +2280,74 @@ class ErpApplicationTests {
         }
     }
 
+    // 검수된 품목의 완료 환불만 기록하고 다른 반품까지 합산하여 원판매 실결제액을 보호한다.
+    @Test
+    void confirmsChannelRefundsOnceWithoutChangingInspectedInventory() throws Exception {
+        seedReturnSales();
+        var pos = serviceJwtTokens.issue("pos-refund", List.of("returns:read", "returns:write"), List.of("RET-STORE"), "POS");
+        var outsider = serviceJwtTokens.issue("pos-refund-other", List.of("returns:read", "returns:write"), List.of("HQ"), "POS");
+        var shop = serviceJwtTokens.issue("shop-refund", List.of("returns:read", "returns:write"), List.of("RET-STORE"), "SHOP");
+        String api = "/api/v1/returns";
+        var role = jdbc.sql("SELECT CAST(id AS CHAR) FROM `role` WHERE code='INVENTORY_OPERATOR'").query(String.class).single();
+        try (var http = HttpClient.newHttpClient(); var admin = new Browser(); var staff = new Browser();
+             var concurrent = Executors.newVirtualThreadPerTaskExecutor()) {
+            transferEmployee(admin, loginAdmin(admin), staff, "ret-refund-inspector", "RET-STORE", List.of(role));
+            var csrf = csrf(staff);
+            var first = reservationRequest(http, "POST", api, pos, "refund-request-one",
+                    returnInput("RET-ORDER-P", "RET-REFUND-ONE", "2025-01-02T00:00:00Z", 1));
+            var second = reservationRequest(http, "POST", api, pos, "refund-request-two",
+                    returnInput("RET-ORDER-P", "RET-REFUND-TWO", "2025-01-02T00:00:00Z", 2));
+            assertThat(List.of(first.statusCode(),second.statusCode())).containsExactly(201, 201);
+            String firstId = body(first).path("returnId").asString();
+            String secondId = body(second).path("returnId").asString();
+            String firstRoute = api + "/" + firstId + "/refund-confirmations";
+            String secondRoute = api + "/" + secondId + "/refund-confirmations";
+            assertError(reservationRequest(http, "POST", firstRoute, pos, "refund-too-early",
+                    refundInput("REF-FIRST", Instant.now().toString(), "2000")), 409, "STATE_CONFLICT");
+
+            String timeFirst = inspectedAt(staff, csrf, firstId, "refund-inspection-first", 1);
+            String timeSecond = inspectedAt(staff, csrf, secondId, "refund-inspection-second", 2);
+            var stock = saleStock("RET-STORE", "RET-SKU");
+            var input = refundInput("REF-FIRST", timeFirst, "2000");
+            assertError(reservationRequest(http, "POST", firstRoute, outsider, "refund-other-place", input), 404, "NOT_FOUND");
+            assertError(reservationRequest(http, "POST", firstRoute, shop, "refund-other-channel", input), 404, "NOT_FOUND");
+            var a = concurrent.submit(() -> reservationRequest(http, "POST", firstRoute, pos, "refund-first", input));
+            var b = concurrent.submit(() -> reservationRequest(http, "POST", firstRoute, pos, "refund-first-repeat", input));
+            var x = a.get();
+            var y = b.get();
+            assertThat(List.of(x.statusCode(), y.statusCode())).containsExactly(201, 201);
+            assertThat(body(x)).isEqualTo(body(y));
+            assertThat(body(channelGet(http, firstRoute + "?externalRefundId=REF-FIRST", pos)).path("items").get(0))
+                    .isEqualTo(body(x));
+            assertThat(body(channelGet(http, api + "/" + firstId, pos)).path("status").asString()).isEqualTo("REFUNDED");
+            assertError(reservationRequest(http, "POST", firstRoute, pos, "refund-same-key-change",
+                    refundInput("REF-FIRST", timeFirst, "1000")), 409, "IDEMPOTENCY_CONFLICT");
+            assertError(reservationRequest(http, "POST", secondRoute, pos, "refund-beyond-cumulative",
+                    refundInput("REF-SECOND", timeSecond, "4001")), 409, "REFUND_LIMIT_EXCEEDED");
+            var completed = reservationRequest(http, "POST", secondRoute, pos, "refund-second",
+                    refundInput("REF-SECOND", timeSecond, "4000"));
+            assertThat(completed.statusCode()).isEqualTo(201);
+            assertThat(saleStock("RET-STORE", "RET-SKU")).isEqualTo(stock);
+            assertThat(jdbc.sql("""
+                    SELECT SUM(i.amount) FROM sales_return_refund_item i JOIN sales_return_refund f ON f.id=i.refund_id
+                    WHERE f.external_refund_id IN ('REF-FIRST', 'REF-SECOND')
+                    """).query(Integer.class).single()).isEqualTo(6000);
+        }
+    }
+
+    private String inspectedAt(Browser staff, String csrf, String id, String key, int quantity) throws Exception {
+        var result = staff.send("POST", "/api/v1/admin/returns/" + id + "/inspections", csrf, """
+                {"items":[{"externalItemId":"ITEM-RET","normalQuantity":%d,"defectiveQuantity":0}]}
+                """.formatted(quantity), key);
+        assertThat(result.statusCode()).isEqualTo(200);
+        return body(result).path("inspectedAt").asString();
+    }
+
+    private Map<String, ?> refundInput(String reference, String time, String amount) {
+        return Map.of("externalRefundId", reference, "completedAt", time,
+                "items", List.of(Map.of("externalItemId", "ITEM-RET", "amount", amount)));
+    }
+
     private Map<String, ?> returnInput(String sale, String reference, String date, int quantity) {
         return Map.of("externalReturnId", reference, "externalTransactionId", sale, "requestedAt", date,
                 "items", List.of(Map.of("externalItemId", "item-ret", "quantity", quantity)));
@@ -2287,6 +2355,14 @@ class ErpApplicationTests {
 
     private void seedReturnSales() {
         // 반품 테스트마다 같은 원거래를 재사용하되 이전 테스트의 반품 신청은 격리 테스트 DB에서 제거한다.
+        jdbc.sql("""
+                DELETE i FROM sales_return_refund_item i JOIN sales_return_refund f ON f.id=i.refund_id
+                JOIN sales_return r ON r.id=f.sales_return_id WHERE r.external_return_id LIKE 'RET-%'
+                """).update();
+        jdbc.sql("""
+                DELETE f FROM sales_return_refund f JOIN sales_return r ON r.id=f.sales_return_id
+                WHERE r.external_return_id LIKE 'RET-%'
+                """).update();
         jdbc.sql("""
                 DELETE i FROM sales_return_item i JOIN sales_return r ON r.id=i.sales_return_id
                 WHERE r.external_return_id LIKE 'RET-%'
