@@ -64,6 +64,11 @@ class PosSessionIntegrationTests {
     private static final AtomicInteger RELEASE_CALLS = new AtomicInteger();
     private static final ConcurrentHashMap<String, String> RELEASED_RESERVATIONS = new ConcurrentHashMap<>();
     private static volatile boolean loseReleaseResponse;
+    private static final AtomicInteger RETURN_POSTS = new AtomicInteger();
+    private static final ConcurrentHashMap<String, tools.jackson.databind.JsonNode> ERP_RETURNS = new ConcurrentHashMap<>();
+    private static volatile String returnPhase;
+    private static volatile String confirmationAt;
+    private static volatile boolean loseReturnResponse;
     private static final AtomicInteger SALE_POSTS = new AtomicInteger();
     private static final AtomicInteger SALE_LOOKUPS = new AtomicInteger();
     private static final AtomicInteger SALE_STATUS = new AtomicInteger(201);
@@ -166,6 +171,11 @@ class PosSessionIntegrationTests {
         RELEASE_STATUS.set(204);
         RELEASE_CALLS.set(0);
         loseReleaseResponse = false;
+        RETURN_POSTS.set(0);
+        ERP_RETURNS.clear();
+        returnPhase = "REQUESTED";
+        confirmationAt = "2026-12-01T08:00:00Z";
+        loseReturnResponse = false;
         SALE_POSTS.set(0);
         SALE_LOOKUPS.set(0);
         SALE_STATUS.set(201);
@@ -176,6 +186,17 @@ class PosSessionIntegrationTests {
     // 새 판매만 제거해 각 테스트가 같은 기준 판매 데이터로 시작하게 한다.
     @AfterEach
     void cleanCreatedSales() {
+        jdbc.sql("""
+                DELETE k FROM sale_return_request_key k JOIN sales_return r ON r.id=k.return_id JOIN sales s ON s.id=r.sales_id
+                WHERE s.external_transaction_id LIKE 'CREATE-%'
+                """).update();
+        jdbc.sql("""
+                DELETE i FROM sales_return_item i JOIN sales_return r ON r.id=i.sales_return_id JOIN sales s ON s.id=r.sales_id
+                WHERE s.external_transaction_id LIKE 'CREATE-%'
+                """).update();
+        jdbc.sql("""
+                DELETE r FROM sales_return r JOIN sales s ON s.id=r.sales_id WHERE s.external_transaction_id LIKE 'CREATE-%'
+                """).update();
         jdbc.sql("""
                 DELETE r FROM sale_cancellation_request r JOIN sales s ON s.id=r.sale_id
                 WHERE s.external_transaction_id LIKE 'CREATE-%'
@@ -672,6 +693,81 @@ class PosSessionIntegrationTests {
         return browser.send(req.POST(HttpRequest.BodyPublishers.ofString(body)).build(), HttpResponse.BodyHandlers.ofString());
     }
 
+    // POS는 실제 판매 완료 시각과 매장을 확인한 후 ERP 반품을 접수하고 검수 결과를 갱신한다.
+    @Test
+    void submitsReturnAndReadsErpInspectionFromTheOriginalStore() throws Exception {
+        var checkout = beginPayment("CREATE-RETURN");
+        var request = returnBody("RETURN-ONE", 1);
+        assertError(409, "STATE_CONFLICT", requestReturn(checkout, "sale-is-unpaid", request));
+        assertError(404, "NOT_FOUND", requestReturn(new Checkout(SALES + "/62", checkout.csrf()), "other-store", request));
+        confirmationAt = java.time.Instant.now().minusSeconds(1).toString();
+        assertEquals(201, pay(checkout, "pay-return", "PAY-RETURN").statusCode());
+        assertError(409, "QUANTITY_LIMIT_EXCEEDED", requestReturn(checkout, "qty-limit", returnBody("RETURN-TOO-MANY", 3)));
+        assertEquals(0, RETURN_POSTS.get());
+
+        var created = requestReturn(checkout, "return-one", request);
+        assertEquals(201, created.statusCode(), created.body());
+        var returnRecord = json.readTree(created.body());
+        assertEquals("REQUESTED", returnRecord.path("status").asString());
+        assertEquals(returnRecord, json.readTree(requestReturn(checkout, "return-alias", request).body()));
+        assertError(409, "IDEMPOTENCY_CONFLICT", requestReturn(checkout, "return-one", returnBody("RETURN-ONE", 2)));
+        assertEquals(1, RETURN_POSTS.get());
+
+        returnPhase = "INSPECTED";
+        String path = checkout.path() + "/returns/" + returnRecord.path("returnId").asString();
+        var inspected = send("GET", path, null, null);
+        assertEquals(200, inspected.statusCode(), inspected.body());
+        assertEquals("INSPECTED", json.readTree(inspected.body()).path("status").asString());
+        assertEquals(1, json.readTree(inspected.body()).path("items").get(0).path("normalQuantity").asInt());
+        assertEquals("INSPECTED", json.readTree(send("GET", checkout.path() + "/returns?clientReturnId=RETURN-ONE", null, null)
+                .body()).path("items").get(0).path("status").asString());
+
+        returnPhase = "REFUNDED";
+        var refunded = json.readTree(send("GET", path, null, null).body());
+        assertEquals("SUCCEEDED", refunded.path("refundStatus").asString());
+        assertEquals("20000", refunded.path("refundedAmount").asString());
+    }
+
+    // 응답 유실 뒤 새 ERP 반품을 만들지 않고 업무 ID로 복구하며 최초 POS 접수 시각을 유지한다.
+    @Test
+    void recoversLostReturnResponseByBusinessReference() throws Exception {
+        var checkout = beginPayment("CREATE-RETURN-LOST");
+        confirmationAt = java.time.Instant.now().minusSeconds(1).toString();
+        assertEquals(201, pay(checkout, "pay-return-lost", "PAY-RETURN-LOST").statusCode());
+        var request = returnBody("RETURN-LOST", 2);
+        loseReturnResponse = true;
+        assertError(503, "ERP_UNAVAILABLE", requestReturn(checkout, "return-lost", request));
+        assertEquals(1, ERP_RETURNS.size());
+        var recovered = requestReturn(checkout, "return-lost", request);
+        assertEquals(201, recovered.statusCode(), recovered.body());
+        assertEquals(1, RETURN_POSTS.get());
+        assertEquals(java.time.Instant.parse(ERP_RETURNS.get("RETURN-LOST").path("requestedAt").asString()),
+                java.time.Instant.parse(json.readTree(recovered.body()).path("requestedAt").asString()));
+    }
+
+    // 오래된 완료 판매의 신규 반품을 ERP에 보내기 전에 차단한다.
+    @Test
+    void rejectsAnExpiredPosReturnBeforeSendingToErp() throws Exception {
+        var checkout = beginPayment("CREATE-EXPIRED-RETURN");
+        confirmationAt = java.time.Instant.now().minus(java.time.Duration.ofDays(8)).toString();
+        assertEquals(201, pay(checkout, "pay-expired-return", "PAY-EXPIRED-RETURN").statusCode());
+        assertError(409, "RETURN_WINDOW_EXPIRED", requestReturn(checkout, "expired-return", returnBody("RETURN-EXPIRED", 1)));
+        assertEquals(0, RETURN_POSTS.get());
+    }
+
+    private static String returnBody(String reference, int quantity) {
+        return """
+                {"clientReturnId":"%s","items":[{"externalItemId":"LINE-1","quantity":%d}]}
+                """.formatted(reference, quantity);
+    }
+
+    private HttpResponse<String> requestReturn(Checkout checkout, String key, String body) throws Exception {
+        var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + checkout.path() + "/returns"))
+                .header("Content-Type", "application/json").header("Idempotency-Key", key)
+                .header("X-CSRF-Token", checkout.csrf());
+        return browser.send(request.POST(HttpRequest.BodyPublishers.ofString(body)).build(), HttpResponse.BodyHandlers.ofString());
+    }
+
     private void due(String transaction) {
         jdbc.sql("UPDATE integration_outbox SET next_attempt_at = UTC_TIMESTAMP(6) WHERE external_transaction_id = :id")
                 .param("id", transaction).update();
@@ -757,6 +853,7 @@ class PosSessionIntegrationTests {
             server.createContext("/oauth2/token", PosSessionIntegrationTests::issueScopedToken);
             server.createContext(PRODUCTS, PosSessionIntegrationTests::products);
             server.createContext(SALES, PosSessionIntegrationTests::erpSale);
+            server.createContext("/api/v1/returns", PosSessionIntegrationTests::erpReturn);
             server.createContext("/api/v1/inventory-reservations", PosSessionIntegrationTests::reserve);
             server.createContext("/api/v1/inventories", PosSessionIntegrationTests::inventory);
             server.createContext("/api/v1/employees/EMP-30/pos-access", request -> {
@@ -787,6 +884,8 @@ class PosSessionIntegrationTests {
             case "reservations:write" -> "pos-reservation";
             case "sales:write" -> "pos-sale-write";
             case "sales:read" -> "pos-sale-read";
+            case "returns:read" -> "pos-return-read";
+            case "returns:write" -> "pos-return-write";
             default -> throw new IllegalArgumentException("테스트에서 정의하지 않은 권한");
         };
         respond(request, 200, """
@@ -899,9 +998,57 @@ class PosSessionIntegrationTests {
         String transaction = body.path("externalTransactionId").asString();
         var result = ERP_SALES.computeIfAbsent(transaction, ignored -> """
                 {"sourceSystem":"POS","externalTransactionId":"%s","reservationId":"%s","locationId":"STORE-SEOUL",
-                 "status":"COMPLETED","confirmedAt":"2026-12-01T08:00:00Z","items":%s}
-                """.formatted(transaction, body.path("reservationId").asString(), body.path("items")));
+                 "status":"COMPLETED","confirmedAt":"%s","items":%s}
+                """.formatted(transaction, body.path("reservationId").asString(), confirmationAt, body.path("items")));
         respond(request, loseSaleResponse ? 503 : 201, result);
+    }
+
+    private static void erpReturn(HttpExchange request) throws IOException {
+        var bearer = request.getRequestHeaders().getFirst("Authorization");
+        if ("POST".equals(request.getRequestMethod())) {
+            RETURN_POSTS.incrementAndGet();
+            var key = request.getRequestHeaders().getFirst("Idempotency-Key");
+            if (!"Bearer pos-return-write".equals(bearer) || key == null || !key.startsWith("pos-return-")) {
+                respond(request, 403, "{}");
+                return;
+            }
+            var body = new tools.jackson.databind.json.JsonMapper().readTree(request.getRequestBody());
+            var reference = body.path("externalReturnId").asString();
+            ERP_RETURNS.putIfAbsent(reference, body);
+            respond(request, loseReturnResponse ? 503 : 201, integratedReturn(ERP_RETURNS.get(reference)));
+            return;
+        }
+        if (!"Bearer pos-return-read".equals(bearer)) {
+            respond(request, 403, "{}");
+            return;
+        }
+        var path = request.getRequestURI().getPath();
+        if (path.endsWith("/refund-confirmations")) {
+            respond(request, 200, "{\"items\":[{\"items\":[{\"amount\":\"20000\"}]}],\"hasNext\":false}");
+            return;
+        }
+        if ("/api/v1/returns".equals(path)) {
+            var filter = request.getRequestURI().getQuery().split("&")[0].substring("externalReturnId=".length());
+            var body = ERP_RETURNS.get(filter);
+            respond(request, 200, "{\"items\":[" + (body == null ? "" : integratedReturn(body)) + "],\"hasNext\":false}");
+            return;
+        }
+        String id = path.substring(path.lastIndexOf('/') + 1);
+        var body = ERP_RETURNS.get(id.substring(4));
+        respond(request, body == null ? 404 : 200, body == null ? "{}" : integratedReturn(body));
+    }
+
+    private static String integratedReturn(tools.jackson.databind.JsonNode body) {
+        var reference = body.path("externalReturnId").asString();
+        var line = body.path("items").get(0);
+        var quantity = line.path("quantity").asInt();
+        return """
+                {"returnId":"RET-%s","externalReturnId":"%s","externalTransactionId":"%s","sourceSystem":"POS",
+                "locationId":"STORE-SEOUL","status":"%s","requestedAt":"%s",
+                "items":[{"externalItemId":"%s","requestedQuantity":%d,"normalQuantity":%d,"defectiveQuantity":0}]}
+                """.formatted(reference, reference, body.path("externalTransactionId").asString(), returnPhase,
+                body.path("requestedAt").asString(), line.path("externalItemId").asString(), quantity,
+                "REQUESTED".equals(returnPhase) ? 0 : quantity);
     }
 
     private static void inventory(HttpExchange request) throws IOException {
