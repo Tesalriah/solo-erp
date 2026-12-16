@@ -114,7 +114,7 @@ public class PosReturns {
 
     public PosReturn.Page list(StoreScope store, long saleId, String reference, String page, String size) {
         sales.detail(store.storeId(), Long.toString(saleId));
-        var pagination = PosSaleSearch.from(null, null, null, null, page, size);
+        var pagination = PosSaleSearch.from(null, null, null, null, null, page, size);
         var rows = returns.list(store.storeId(), saleId, PosReturn.reference(reference), pagination.page(), pagination.size());
         var visible = rows.stream().limit(pagination.size()).toList();
         var result = reference == null ? returns.views(visible) : visible.stream().map(row -> refresh(store, row)).toList();
