@@ -37,7 +37,7 @@ public class PosSales {
         return sale.withLines(sales.lines(storeId, List.of(sale.id())).stream().map(LineRow::line).toList());
     }
 
-    private static long identifier(String saleId) {
+    public static long identifier(String saleId) {
         if (!saleId.matches("[1-9][0-9]{0,18}")) {
             throw PosApiProblem.SALE_NOT_FOUND.exception();
         }

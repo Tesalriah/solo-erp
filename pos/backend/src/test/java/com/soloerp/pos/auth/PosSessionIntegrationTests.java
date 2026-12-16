@@ -18,6 +18,7 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import com.soloerp.pos.sales.service.PosSaleDispatch;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.AfterAll;
@@ -59,6 +60,11 @@ class PosSessionIntegrationTests {
     private static final AtomicInteger RESERVATION_STATUS = new AtomicInteger(201);
     private static final AtomicInteger RESERVATION_CALLS = new AtomicInteger();
     private static final ConcurrentHashMap<String, String> ERP_RESERVATIONS = new ConcurrentHashMap<>();
+    private static final AtomicInteger SALE_POSTS = new AtomicInteger();
+    private static final AtomicInteger SALE_LOOKUPS = new AtomicInteger();
+    private static final AtomicInteger SALE_STATUS = new AtomicInteger(201);
+    private static final ConcurrentHashMap<String, String> ERP_SALES = new ConcurrentHashMap<>();
+    private static volatile boolean loseSaleResponse;
     private static final AtomicInteger PRODUCT_CALLS = new AtomicInteger();
     private static final AtomicInteger STOCK_CALLS = new AtomicInteger();
     private static volatile String stockLocation = "STORE-SEOUL";
@@ -80,6 +86,9 @@ class PosSessionIntegrationTests {
     @Autowired
     ObjectMapper json;
 
+    @Autowired
+    PosSaleDispatch dispatch;
+
     private final CookieManager cookies = new CookieManager(null, CookiePolicy.ACCEPT_ALL);
     private final HttpClient browser = HttpClient.newBuilder().cookieHandler(cookies).build();
 
@@ -90,6 +99,7 @@ class PosSessionIntegrationTests {
         properties.add("spring.datasource.username", mysql::getUsername);
         properties.add("spring.datasource.password", mysql::getPassword);
         properties.add("pos.erp.url", () -> "http://127.0.0.1:" + ERP.getAddress().getPort());
+        properties.add("pos.sales.retry-enabled", () -> false);
         properties.add("pos.erp.client-id", () -> "pos-fixture");
         properties.add("pos.erp.client-secret", () -> "fixture-only");
         properties.add("server.servlet.session.cookie.secure", () -> false);
@@ -148,11 +158,23 @@ class PosSessionIntegrationTests {
         RESERVATION_STATUS.set(201);
         RESERVATION_CALLS.set(0);
         ERP_RESERVATIONS.clear();
+        SALE_POSTS.set(0);
+        SALE_LOOKUPS.set(0);
+        SALE_STATUS.set(201);
+        ERP_SALES.clear();
+        loseSaleResponse = false;
     }
 
     // 새 판매만 제거해 각 테스트가 같은 기준 판매 데이터로 시작하게 한다.
     @AfterEach
     void cleanCreatedSales() {
+        jdbc.sql("DELETE FROM integration_outbox WHERE external_transaction_id LIKE 'CREATE-%'").update();
+        jdbc.sql("""
+                DELETE k FROM payment_request_key k JOIN payment p ON p.id=k.payment_id JOIN sales s ON s.id=p.sales_id
+                WHERE s.external_transaction_id LIKE 'CREATE-%'
+                """).update();
+        jdbc.sql("DELETE p FROM payment p JOIN sales s ON s.id=p.sales_id WHERE s.external_transaction_id LIKE 'CREATE-%'")
+                .update();
         jdbc.sql("DELETE k FROM sale_creation_key k JOIN sales s ON s.id=k.sale_id WHERE s.external_transaction_id LIKE 'CREATE-%'")
                 .update();
         jdbc.sql("DELETE i FROM sales_item i JOIN sales s ON s.id=i.sales_id WHERE s.external_transaction_id LIKE 'CREATE-%'")
@@ -446,6 +468,135 @@ class PosSessionIntegrationTests {
         assertEquals(1, ERP_RESERVATIONS.size());
     }
 
+    // 모의 결제와 ERP 확정 뒤에만 영수증을 제공하며 다시 결제해도 같은 결제 결과를 복원한다.
+    @Test
+    void completesSaleAndProvidesReceiptAfterErpConfirmation() throws Exception {
+        var sale = beginPayment("CREATE-PAID");
+        assertError(409, "STATE_CONFLICT", send("GET", sale.path() + "/receipt", null, null));
+        assertError(404, "NOT_FOUND", pay(new Checkout(SALES + "/62", sale.csrf()), "other-store", "PAY-OTHER"));
+        assertError(403, "CSRF_INVALID", pay(new Checkout(sale.path(), null), "pay-key", "PAY-ONE"));
+        var first = pay(sale, "pay-key", "PAY-ONE");
+        assertEquals(201, first.statusCode(), first.body());
+        var payment = json.readTree(first.body());
+        assertEquals("SUCCEEDED", payment.path("status").asString());
+        assertEquals("40000", payment.path("amount").asString());
+        var replay = pay(sale, "pay-alias", "PAY-ONE");
+        assertEquals(201, replay.statusCode(), replay.body());
+        assertEquals(payment, json.readTree(replay.body()));
+        assertError(409, "IDEMPOTENCY_CONFLICT", pay(sale, "pay-key", "PAY-DIFFERENT"));
+        assertError(409, "STATE_CONFLICT", pay(sale, "new-key", "PAY-DIFFERENT"));
+        assertEquals(1, SALE_POSTS.get());
+
+        var list = send("GET", sale.path() + "/payments?clientPaymentId=PAY-ONE", null, null);
+        assertEquals(200, list.statusCode(), list.body());
+        assertEquals(payment, json.readTree(list.body()).path("items").get(0));
+        assertEquals(payment, json.readTree(send("GET", sale.path() + "/payments/"
+                + payment.path("paymentId").asString(), null, null).body()));
+        var receipt = send("GET", sale.path() + "/receipt", null, null);
+        assertEquals(200, receipt.statusCode(), receipt.body());
+        var result = json.readTree(receipt.body());
+        assertEquals("2026-12-01T08:00:00Z", result.path("completedAt").asString());
+        assertEquals("40000", result.path("paidAmount").asString());
+    }
+
+    // ERP가 확정 뒤 응답을 잃어도 상태를 먼저 조회해 재전송 없이 완료 시각을 복원한다.
+    @Test
+    void recoversLostErpConfirmationByLookingUpTheOriginalSale() throws Exception {
+        var sale = beginPayment("CREATE-LOST");
+        loseSaleResponse = true;
+        assertEquals(201, pay(sale, "lost-key", "PAY-LOST").statusCode());
+        var pending = json.readTree(send("GET", sale.path(), null, null).body());
+        assertEquals("PENDING_ERP", pending.path("status").asString());
+        assertEquals("RETRY_PENDING", pending.path("integrationStatus").asString());
+        assertError(409, "STATE_CONFLICT", send("GET", sale.path() + "/receipt", null, null));
+
+        due("CREATE-LOST");
+        dispatch.sendDue();
+        assertEquals(1, SALE_LOOKUPS.get());
+        assertEquals(1, SALE_POSTS.get());
+        assertEquals(1, ERP_SALES.size());
+        assertEquals(200, send("GET", sale.path() + "/receipt", null, null).statusCode());
+    }
+
+    // 일시 장애는 ERP 확정 없이 세 번만 재시도하고 권한 거절은 즉시 운영자 확인으로 남긴다.
+    @Test
+    void limitsRetriesAndKeepsUnconfirmedSalesPending() throws Exception {
+        var sale = beginPayment("CREATE-OUTAGE");
+        SALE_STATUS.set(503);
+        assertEquals(201, pay(sale, "outage-key", "PAY-OUTAGE").statusCode());
+        for (int expected : new int[]{5, 30, 120}) {
+            long delay = jdbc.sql("""
+                    SELECT TIMESTAMPDIFF(SECOND, UTC_TIMESTAMP(6), next_attempt_at) FROM integration_outbox
+                    WHERE external_transaction_id='CREATE-OUTAGE'
+                    """).query(Long.class).single();
+            assertTrue(delay >= expected - 2 && delay <= expected, "scheduled retry " + delay);
+            due("CREATE-OUTAGE");
+            dispatch.sendDue();
+        }
+        dispatch.sendDue();
+        assertEquals(4, SALE_POSTS.get());
+        assertEquals(3, SALE_LOOKUPS.get());
+        assertTrue(ERP_SALES.isEmpty());
+        assertEquals("REQUIRES_REVIEW", json.readTree(send("GET", sale.path(), null, null).body())
+                .path("integrationStatus").asString());
+        assertError(409, "STATE_CONFLICT", send("GET", sale.path() + "/receipt", null, null));
+
+        var forbidden = beginPayment("CREATE-ERP-FORBIDDEN");
+        SALE_STATUS.set(403);
+        assertEquals(201, pay(forbidden, "forbidden-key", "PAY-FORBIDDEN").statusCode());
+        dispatch.sendDue();
+        assertEquals(5, SALE_POSTS.get());
+        assertEquals("REQUIRES_REVIEW", json.readTree(send("GET", forbidden.path(), null, null).body())
+                .path("integrationStatus").asString());
+    }
+
+    // 동시에 결제 버튼을 눌러도 한 결제와 한 ERP 판매 전송만 남는다.
+    @Test
+    void concurrentPaymentCreatesOnePaymentAndOneErpSale() throws Exception {
+        var sale = beginPayment("CREATE-PAY-PARALLEL");
+        try (var workers = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+            var a = workers.submit(() -> pay(sale, "parallel-pay", "PAY-PARALLEL"));
+            var b = workers.submit(() -> pay(sale, "parallel-pay", "PAY-PARALLEL"));
+            var first = a.get();
+            var second = b.get();
+            assertEquals(201, first.statusCode(), first.body());
+            assertEquals(201, second.statusCode(), second.body());
+            assertEquals(json.readTree(first.body()), json.readTree(second.body()));
+        }
+        assertEquals(1, SALE_POSTS.get());
+        assertEquals(1, ERP_SALES.size());
+        assertEquals(1L, jdbc.sql("""
+                SELECT COUNT(*) FROM payment p JOIN sales s ON s.id=p.sales_id
+                WHERE s.external_transaction_id = 'CREATE-PAY-PARALLEL'
+                """).query(Long.class).single());
+    }
+
+    private void due(String transaction) {
+        jdbc.sql("UPDATE integration_outbox SET next_attempt_at = UTC_TIMESTAMP(6) WHERE external_transaction_id = :id")
+                .param("id", transaction).update();
+    }
+
+    private Checkout beginPayment(String transaction) throws Exception {
+        assertEquals(200, login(token(send("GET", CSRF, null, null))).statusCode());
+        var csrf = token(send("GET", CSRF, null, null));
+        var recent = createSale(csrf, transaction, saleRequest(transaction, "SEOUL-01", "TS-NM", 2));
+        assertEquals(201, recent.statusCode(), recent.body());
+        return new Checkout(SALES + "/" + json.readTree(recent.body()).path("saleId").asString(), csrf);
+    }
+
+    private HttpResponse<String> pay(Checkout sale, String key, String reference) throws Exception {
+        var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + sale.path() + "/payments"))
+                .header("Content-Type", "application/json").header("Idempotency-Key", key);
+        if (sale.csrf() != null) {
+            request.header("X-CSRF-Token", sale.csrf());
+        }
+        return browser.send(request.POST(HttpRequest.BodyPublishers.ofString(
+                "{\"clientPaymentId\":\"" + reference + "\"}")).build(), HttpResponse.BodyHandlers.ofString());
+    }
+
+    private record Checkout(String path, String csrf) {
+    }
+
     private static String saleRequest(String transaction, String terminal, String sku, int quantity) {
         return """
                 {"clientSaleId":"%s","terminalId":"%s","items":[{"skuId":"%s","quantity":%d}]}
@@ -504,6 +655,7 @@ class PosSessionIntegrationTests {
             var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
             server.createContext("/oauth2/token", PosSessionIntegrationTests::issueScopedToken);
             server.createContext(PRODUCTS, PosSessionIntegrationTests::products);
+            server.createContext(SALES, PosSessionIntegrationTests::erpSale);
             server.createContext("/api/v1/inventory-reservations", PosSessionIntegrationTests::reserve);
             server.createContext("/api/v1/inventories", PosSessionIntegrationTests::inventory);
             server.createContext("/api/v1/employees/EMP-30/pos-access", request -> {
@@ -532,6 +684,8 @@ class PosSessionIntegrationTests {
             case "catalog:read" -> "pos-products";
             case "inventory:read" -> "pos-inventory";
             case "reservations:write" -> "pos-reservation";
+            case "sales:write" -> "pos-sale-write";
+            case "sales:read" -> "pos-sale-read";
             default -> throw new IllegalArgumentException("테스트에서 정의하지 않은 권한");
         };
         respond(request, 200, """
@@ -581,6 +735,40 @@ class PosSessionIntegrationTests {
                 {"reservationId":"%s","reservationRequestId":"%s","externalTransactionId":"%s",
                  "locationId":"STORE-SEOUL","status":"ACTIVE","items":%s}
                 """.formatted(reservationId, key, body.path("externalTransactionId").asString(), body.path("items")));
+    }
+
+    private static void erpSale(HttpExchange request) throws IOException {
+        var bearer = request.getRequestHeaders().getFirst("Authorization");
+        if ("GET".equals(request.getRequestMethod())) {
+            SALE_LOOKUPS.incrementAndGet();
+            if (!"Bearer pos-sale-read".equals(bearer)) {
+                respond(request, 403, "{}");
+                return;
+            }
+            String key = java.util.Arrays.stream(request.getRequestURI().getQuery().split("&"))
+                    .filter(term -> term.startsWith("externalTransactionId=")).findFirst().orElseThrow()
+                    .substring("externalTransactionId=".length());
+            respond(request, 200, "{\"items\":[" + ERP_SALES.getOrDefault(key, "") + "],\"hasNext\":false}");
+            return;
+        }
+        SALE_POSTS.incrementAndGet();
+        var body = new tools.jackson.databind.json.JsonMapper().readTree(request.getRequestBody());
+        if (!"Bearer pos-sale-write".equals(bearer) || request.getRequestHeaders().getFirst("Idempotency-Key") == null
+                || !ERP_RESERVATIONS.containsValue(body.path("reservationId").asString())
+                || !body.path("paidAt").isString() || !body.path("paymentId").asString().startsWith("PAY-")) {
+            respond(request, 403, "{}");
+            return;
+        }
+        if (SALE_STATUS.get() != 201) {
+            respond(request, SALE_STATUS.get(), "{}");
+            return;
+        }
+        String transaction = body.path("externalTransactionId").asString();
+        var result = ERP_SALES.computeIfAbsent(transaction, ignored -> """
+                {"sourceSystem":"POS","externalTransactionId":"%s","reservationId":"%s","locationId":"STORE-SEOUL",
+                 "status":"COMPLETED","confirmedAt":"2026-12-01T08:00:00Z","items":%s}
+                """.formatted(transaction, body.path("reservationId").asString(), body.path("items")));
+        respond(request, loseSaleResponse ? 503 : 201, result);
     }
 
     private static void inventory(HttpExchange request) throws IOException {
