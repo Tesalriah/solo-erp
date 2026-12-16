@@ -20,6 +20,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Pattern;
 
@@ -61,11 +62,7 @@ class PosErpSmokeTests {
     void stopServices() throws InterruptedException {
         try {
             for (var process : processes.reversed()) {
-                process.destroy();
-                if (!process.waitFor(8, TimeUnit.SECONDS)) {
-                    process.destroyForcibly();
-                    assertTrue(process.waitFor(8, TimeUnit.SECONDS), "테스트에서 실행한 JVM 종료");
-                }
+                stopProcess(process);
             }
         } finally {
             if (erpLink != null) {
@@ -74,6 +71,14 @@ class PosErpSmokeTests {
             if (shopDatabase != null) {
                 shopDatabase.stop();
             }
+        }
+    }
+
+    private static void stopProcess(Process process) throws InterruptedException {
+        process.destroy();
+        if (!process.waitFor(8, TimeUnit.SECONDS)) {
+            process.destroyForcibly();
+            assertTrue(process.waitFor(8, TimeUnit.SECONDS), "테스트에서 실행한 JVM 종료");
         }
     }
 
@@ -91,9 +96,10 @@ class PosErpSmokeTests {
         var hash = erpDb.sql("SELECT password_hash FROM user_account WHERE login_id='fixture-admin'").query(String.class).single();
         seedErp(erpDb, hash);
         erpLink = new ErpResponseLoss(erp.base());
-        var pos = start("pos", Path.of("build/libs/app.jar"), POS_DB, Map.of(
+        var posConfig = Map.of(
                 "SPRING_PROFILES_ACTIVE", "", "ERP_API_URL", erpLink.address().toString(), "ERP_POS_CLIENT_ID", "smoke-pos",
-                "ERP_POS_CLIENT_SECRET", SECRET, "POS_SESSION_COOKIE_SECURE", "false"));
+                "ERP_POS_CLIENT_SECRET", SECRET, "POS_SESSION_COOKIE_SECURE", "false");
+        var pos = start("pos", Path.of("build/libs/app.jar"), POS_DB, posConfig);
         var posDb = jdbc(POS_DB);
         seedPos(posDb, hash);
         var posCsrf = login(pos);
@@ -121,17 +127,7 @@ class PosErpSmokeTests {
         assertEquals(List.of(13, 0, 0), stock(erpDb, "SMOKE-STORE"));
 
         // POS 실제 재시도 스케줄러는 기존 거래를 조회해 영수증을 복원한다.
-        var recoveryDeadline = System.nanoTime() + Duration.ofSeconds(20).toNanos();
-        String status;
-        do {
-            status = posDb.sql("SELECT status FROM sales WHERE external_transaction_id='SMOKE-SALE'")
-                    .query(String.class).single();
-            if ("COMPLETED".equals(status)) {
-                break;
-            }
-            Thread.sleep(150);
-        } while (System.nanoTime() < recoveryDeadline);
-        assertEquals("COMPLETED", status);
+        awaitCompletedSale(posDb, "SMOKE-SALE");
         assertEquals(1, erpLink.lookups.get());
         assertEquals(paid, call(pos, "POST", paymentPath, 201, posCsrf, "pay-key", paymentRequest));
         assertEquals(1, erpLink.confirmations.get());
@@ -173,10 +169,74 @@ class PosErpSmokeTests {
                 """).param("reference", erpReturn).query(Integer.class).single());
         assertEquals(1, posDb.sql("SELECT defective_quantity FROM sales_return_item").query(Integer.class).single());
 
+        verifiesPendingSaleAfterRestart(pos, posCsrf, posConfig, posDb, erpDb);
+
         String shopJar = System.getenv("SOLOERP_SHOP_SMOKE_JAR");
         if (shopJar != null && !shopJar.isBlank()) {
             verifyShopCatalog(erp, erpDb, hash, Path.of(shopJar), products.path("items").get(0));
         }
+    }
+
+    // ERP 판매 확정 경로가 잠시 중단돼도 새 POS 프로세스가 같은 DB의 전송 대기 건을 이어받는다.
+    private void verifiesPendingSaleAfterRestart(Site pos, String csrf, Map<String, String> config,
+                                                 JdbcClient posDb, JdbcClient erpDb) throws Exception {
+        var sale = call(pos, "POST", "/api/v1/sales", 201, csrf, "restart-sale-key", """
+                {"clientSaleId":"SMOKE-RESTART","terminalId":"SMOKE-TERMINAL","items":[{"skuId":"TS-SMOKE","quantity":1}]}
+                """);
+        String salePath = "/api/v1/sales/" + sale.path("saleId").asString();
+        int priorLookups = erpLink.lookups.get();
+        int priorConfirmations = erpLink.confirmations.get();
+        erpLink.confirmationUnavailable.set(true);
+        call(pos, "POST", salePath + "/payments", 201, csrf, "restart-pay-key", """
+                {"clientPaymentId":"SMOKE-RESTART-PAYMENT"}
+                """);
+        stopProcess(pos.process());
+        assertEquals("RETRY_PENDING", posDb.sql("""
+                SELECT status FROM integration_outbox WHERE external_transaction_id='SMOKE-RESTART'
+                """).query(String.class).single());
+        assertEquals("PENDING_ERP", saleStatus(posDb, "SMOKE-RESTART"));
+        assertEquals(0, erpDb.sql("""
+                SELECT COUNT(*) FROM sales WHERE source_system='POS' AND external_transaction_id='SMOKE-RESTART'
+                """).query(Integer.class).single());
+        assertEquals(List.of(13, 1, 1), stock(erpDb, "SMOKE-STORE"));
+
+        erpLink.confirmationUnavailable.set(false);
+        var restarted = start("pos-restarted", Path.of("build/libs/app.jar"), POS_DB, config);
+        awaitCompletedSale(posDb, "SMOKE-RESTART");
+        login(restarted);
+        var receipt = call(restarted, "GET", salePath + "/receipt", 200, null, null, null);
+        assertEquals("20000", receipt.path("paidAmount").asString());
+        assertEquals(priorLookups + 1, erpLink.lookups.get());
+        assertEquals(priorConfirmations + 1, erpLink.confirmations.get());
+        assertEquals("SUCCEEDED", posDb.sql("""
+                SELECT status FROM integration_outbox WHERE external_transaction_id='SMOKE-RESTART'
+                """).query(String.class).single());
+        assertEquals(1, posDb.sql("""
+                SELECT COUNT(*) FROM payment p JOIN sales s ON p.sales_id=s.id
+                WHERE s.external_transaction_id='SMOKE-RESTART'
+                """).query(Integer.class).single());
+        assertEquals(1, erpDb.sql("""
+                SELECT COUNT(*) FROM sales WHERE source_system='POS' AND external_transaction_id='SMOKE-RESTART'
+                AND recognized_at IS NOT NULL
+                """).query(Integer.class).single());
+        assertEquals(List.of(12, 0, 1), stock(erpDb, "SMOKE-STORE"));
+        assertEquals(2, erpDb.sql("SELECT COUNT(*) FROM inventory_history WHERE event_type='POS_SALE_CONSUMED'")
+                .query(Integer.class).single());
+    }
+
+    private static void awaitCompletedSale(JdbcClient db, String transaction) throws InterruptedException {
+        long deadline = System.nanoTime() + Duration.ofSeconds(45).toNanos();
+        String status = saleStatus(db, transaction);
+        while (!"COMPLETED".equals(status) && System.nanoTime() < deadline) {
+            Thread.sleep(150);
+            status = saleStatus(db, transaction);
+        }
+        assertEquals("COMPLETED", status, "판매 상태 " + transaction);
+    }
+
+    private static String saleStatus(JdbcClient db, String transaction) {
+        return db.sql("SELECT status FROM sales WHERE external_transaction_id=:transaction")
+                .param("transaction", transaction).query(String.class).single();
     }
 
     // Shop도 같은 ERP에 실서비스 토큰으로 연결하고 현재 판매 상태에 따라 공개 응답이 바뀌는지 확인한다.
@@ -221,6 +281,7 @@ class PosErpSmokeTests {
         private final AtomicInteger confirmations = new AtomicInteger();
         private final AtomicInteger lookups = new AtomicInteger();
         private final AtomicInteger lostStatus = new AtomicInteger();
+        private final AtomicBoolean confirmationUnavailable = new AtomicBoolean();
 
         ErpResponseLoss(URI erp) throws IOException {
             this.erp = erp;
@@ -240,6 +301,10 @@ class PosErpSmokeTests {
                 boolean confirm = SALES.equals(incoming.getPath()) && "POST".equals(method);
                 boolean lookup = SALES.equals(incoming.getPath()) && "GET".equals(method);
                 byte[] body = exchange.getRequestBody().readAllBytes();
+                if (confirm && confirmationUnavailable.get()) {
+                    exchange.sendResponseHeaders(503, -1);
+                    return;
+                }
                 var request = HttpRequest.newBuilder(URI.create(erp.toString() + incoming.toASCIIString()))
                         .timeout(Duration.ofSeconds(10)).method(method, body.length == 0
                                 ? HttpRequest.BodyPublishers.noBody() : HttpRequest.BodyPublishers.ofByteArray(body));
@@ -294,7 +359,7 @@ class PosErpSmokeTests {
             var match = SERVER_PORT.matcher(Files.readString(log));
             if (match.find()) {
                 var site = new Site(URI.create("http://127.0.0.1:" + match.group(1)),
-                        HttpClient.newBuilder().cookieHandler(new CookieManager()).build());
+                        HttpClient.newBuilder().cookieHandler(new CookieManager()).build(), process);
                 // 로그 출력 직후에도 Actuator가 실제로 요청을 받는지 확인한다.
                 var req = HttpRequest.newBuilder(site.base().resolve("/actuator/health")).timeout(Duration.ofSeconds(2)).build();
                 try {
@@ -416,6 +481,6 @@ class PosErpSmokeTests {
                 .param("login", STAFF).param("hash", hash).update();
     }
 
-    private record Site(URI base, HttpClient client) {
+    private record Site(URI base, HttpClient client, Process process) {
     }
 }
