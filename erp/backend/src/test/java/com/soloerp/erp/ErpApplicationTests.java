@@ -2414,6 +2414,112 @@ class ErpApplicationTests {
                 """).update();
     }
 
+    // 서울 자정 양쪽 판매에 중복 조인 없이 매출을 집계하고 별도 영업일에 완료 환불을 차감한다.
+    @Test
+    void aggregatesSeoulBusinessDatesByChannelSkuLocationAndCurrentCategory() throws Exception {
+        seedStatistics();
+        var category = jdbc.sql("SELECT id FROM category WHERE code='STAT-CAT'").query(Long.class).single();
+        String path = "/api/v1/statistics/sales";
+        String dates = "?from=2025-02-01&to=2025-02-03";
+        try (var admin = new Browser(); var worker = new Browser()) {
+            String token = loginAdmin(admin);
+            transferEmployee(admin, token, worker, "stat-worker", "STAT-STORE",
+                    List.of(jdbc.sql("SELECT CAST(id AS CHAR) FROM `role` WHERE code='INVENTORY_OPERATOR'")
+                            .query(String.class).single()));
+            assertError(worker.send("GET", path + dates, null, null), 403, "FORBIDDEN");
+            assertError(admin.send("GET", path + "?from=2025-02-03&to=2025-02-01", null, null), 400, "VALIDATION_FAILED");
+            assertError(admin.send("GET", path + dates + "&bucketBy=UNKNOWN", null, null), 400, "VALIDATION_FAILED");
+
+            var result = admin.send("GET", path + dates, null, null);
+            assertThat(result.statusCode()).isEqualTo(200);
+            assertThat(body(result).path("timeZone").asString()).isEqualTo("Asia/Seoul");
+            var days = body(result).path("items");
+            assertThat(days.size()).isEqualTo(3);
+            assertThat(days.get(0).path("date").asString()).isEqualTo("2025-02-01");
+            assertThat(days.get(0).path("grossAmount").asString()).isEqualTo("3000");
+            assertThat(days.get(0).path("discountAmount").asString()).isEqualTo("300");
+            assertThat(days.get(0).path("soldQuantity").asInt()).isEqualTo(3);
+            assertThat(days.get(0).path("netAmount").asString()).isEqualTo("2700");
+            assertThat(days.get(1).path("netAmount").asString()).isEqualTo("4000");
+            assertThat(days.get(1).path("date").asString()).isEqualTo("2025-02-02");
+            assertThat(days.get(2).path("refundAmount").asString()).isEqualTo("900");
+            assertThat(days.get(2).path("soldQuantity").asInt()).isZero();
+            assertThat(days.get(2).path("netAmount").asString()).isEqualTo("-900");
+
+            var categories = body(admin.send("GET", path + dates + "&categoryId=" + category + "&bucketBy=CATEGORY",
+                    null, null)).path("items");
+            assertThat(categories.get(0).path("categoryId").asString()).isEqualTo(category.toString());
+            var channels = body(admin.send("GET", path + dates + "&sourceSystem=SHOP&bucketBy=CHANNEL", null, null))
+                    .path("items");
+            assertThat(channels.size()).isEqualTo(1);
+            assertThat(channels.get(0).path("sourceSystem").asString()).isEqualTo("SHOP");
+            var stores = body(admin.send("GET", path + dates + "&locationId=STAT-STORE&bucketBy=LOCATION",
+                    null, null)).path("items");
+            assertThat(stores.size()).isEqualTo(2);
+            assertThat(stores.get(1).path("locationId").asString()).isEqualTo("STAT-STORE");
+            var skus = body(admin.send("GET", path + "?from=2025-02-02&to=2025-02-02&skuId=STAT-SKU&bucketBy=SKU",
+                    null, null)).path("items");
+            assertThat(skus.size()).isEqualTo(1);
+            assertThat(skus.get(0).path("skuId").asString()).isEqualTo("STAT-SKU");
+        }
+    }
+
+    private void seedStatistics() {
+        jdbc.sql("""
+                INSERT INTO location (code,name,type) VALUES ('STAT-STORE','집계 매장','STORE'), ('STAT-WH','집계 창고','WAREHOUSE')
+                """).update();
+        jdbc.sql("INSERT INTO category (code,name) VALUES ('STAT-CAT','매출 통계 분류')").update();
+        jdbc.sql("INSERT INTO product (name,category_id) SELECT '집계 검증 상품',id FROM category WHERE code='STAT-CAT'").update();
+        jdbc.sql("""
+                INSERT INTO product_variant (product_id,sku_code,color,size,purchase_cost,base_price)
+                SELECT id,'STAT-SKU','네이비','M',500,1000 FROM product WHERE name='집계 검증 상품'
+                """).update();
+        jdbc.sql("""
+                INSERT INTO inventory_reservation (reservation_code,source_system,external_transaction_id,location_id,status,created_at)
+                SELECT CONCAT('RSV-',d.tx),d.source,d.tx,l.id,d.status,'2025-02-01 13:00:00'
+                FROM location l JOIN (
+                    SELECT 'STAT-POS' tx,'POS' source,'STAT-STORE' place,'CONSUMED' status
+                    UNION ALL SELECT 'STAT-SHOP','SHOP','STAT-WH','CONSUMED'
+                    UNION ALL SELECT 'STAT-CANCELLED','SHOP','STAT-WH','RELEASED'
+                ) d ON d.place=l.code
+                """).update();
+        jdbc.sql("""
+                INSERT INTO sales (sale_code,source_system,external_transaction_id,location_id,reservation_id,confirmed_at,
+                    recognized_at,shipped_at)
+                SELECT CONCAT('SAL-',external_transaction_id),source_system,external_transaction_id,location_id,id,'2025-02-01 14:00:00',
+                    CASE external_transaction_id WHEN 'STAT-POS' THEN '2025-02-01 14:59:59.999999'
+                        WHEN 'STAT-SHOP' THEN '2025-02-01 15:00:00' END,
+                    IF(external_transaction_id='STAT-SHOP','2025-02-01 15:00:00',NULL)
+                FROM inventory_reservation WHERE external_transaction_id IN ('STAT-POS','STAT-SHOP','STAT-CANCELLED')
+                """).update();
+        jdbc.sql("""
+                INSERT INTO sales_item (sales_id,product_variant_id,external_item_id,sku_code,product_name,quantity,
+                    unit_price,discount_amount,paid_amount)
+                SELECT s.id,v.id,'STAT-ITEM','STAT-SKU','집계 검증 상품',IF(s.source_system='POS',3,4),
+                    1000,IF(s.source_system='POS',300,0),IF(s.source_system='POS',2700,4000)
+                FROM sales s CROSS JOIN product_variant v WHERE s.external_transaction_id LIKE 'STAT-%' AND v.sku_code='STAT-SKU'
+                """).update();
+        jdbc.sql("""
+                INSERT INTO sales_return (sales_id,location_id,source_system,external_return_id,status,requested_at,inspected_at)
+                SELECT s.id,s.location_id,'POS','STAT-RETURN','REFUNDED','2025-02-02 01:00:00','2025-02-02 04:00:00'
+                FROM sales s WHERE s.external_transaction_id='STAT-POS'
+                """).update();
+        jdbc.sql("""
+                INSERT INTO sales_return_item (sales_return_id,sales_item_id,requested_quantity,normal_quantity)
+                SELECT r.id,i.id,1,1 FROM sales_return r JOIN sales_item i ON i.sales_id=r.sales_id
+                WHERE r.external_return_id='STAT-RETURN'
+                """).update();
+        jdbc.sql("""
+                INSERT INTO sales_return_refund (sales_return_id,source_system,external_refund_id,completed_at)
+                SELECT id,'POS','STAT-REFUND','2025-02-02 15:00:00' FROM sales_return WHERE external_return_id='STAT-RETURN'
+                """).update();
+        jdbc.sql("""
+                INSERT INTO sales_return_refund_item (refund_id,sales_return_item_id,amount)
+                SELECT f.id,i.id,900 FROM sales_return_refund f JOIN sales_return_item i ON i.sales_return_id=f.sales_return_id
+                WHERE f.external_refund_id='STAT-REFUND'
+                """).update();
+    }
+
     private HttpResponse<String> channelGet(HttpClient client, String path, String token) throws Exception {
         return client.send(HttpRequest.newBuilder(uri(path)).header("Authorization", "Bearer " + token).GET().build(),
                 HttpResponse.BodyHandlers.ofString());
