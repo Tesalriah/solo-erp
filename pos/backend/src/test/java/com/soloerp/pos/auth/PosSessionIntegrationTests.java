@@ -380,11 +380,14 @@ class PosSessionIntegrationTests {
                 + "&to=2026-12-01T00:00:00Z&clientSaleId=OLD-SEOUL", null, null);
         assertEquals(200, filtered.statusCode(), filtered.body());
         assertEquals(1, json.readTree(filtered.body()).path("items").size());
-        var denied = send("GET", SALES + "?clientSaleId=NEW-BUSAN", null, null);
+        // 타 매장에만 일치하는 연동 상태가 있어도 검색 결과에 포함되지 않는다.
+        jdbc.sql("UPDATE sales SET integration_status=\'REQUIRES_REVIEW\' WHERE external_transaction_id=\'NEW-BUSAN\'").update();
+        var denied = send("GET", SALES + "?clientSaleId=NEW-BUSAN&integrationStatus=REQUIRES_REVIEW", null, null);
         assertEquals(200, denied.statusCode(), denied.body());
         assertEquals(0, json.readTree(denied.body()).path("items").size());
 
         assertError(400, "VALIDATION_FAILED", send("GET", SALES + "?status=UNKNOWN", null, null));
+        assertError(400, "VALIDATION_FAILED", send("GET", SALES + "?integrationStatus=UNKNOWN", null, null));
         assertError(400, "VALIDATION_FAILED", send("GET", SALES + "?from=2026-12-02T00:00:00Z&to=2026-12-01T00:00:00Z", null, null));
     }
 
@@ -557,6 +560,7 @@ class PosSessionIntegrationTests {
         var sale = beginPayment("CREATE-OUTAGE");
         SALE_STATUS.set(503);
         assertEquals(201, pay(sale, "outage-key", "PAY-OUTAGE").statusCode());
+        assertSaleIntegrationFilter("RETRY_PENDING", "CREATE-OUTAGE");
         for (int expected : new int[]{5, 30, 120}) {
             long delay = jdbc.sql("""
                     SELECT TIMESTAMPDIFF(SECOND, UTC_TIMESTAMP(6), next_attempt_at) FROM integration_outbox
@@ -574,6 +578,7 @@ class PosSessionIntegrationTests {
                 .path("integrationStatus").asString());
         assertError(409, "STATE_CONFLICT", send("GET", sale.path() + "/receipt", null, null));
 
+        assertSaleIntegrationFilter("REQUIRES_REVIEW", "CREATE-OUTAGE");
         var forbidden = beginPayment("CREATE-ERP-FORBIDDEN");
         SALE_STATUS.set(403);
         assertEquals(201, pay(forbidden, "forbidden-key", "PAY-FORBIDDEN").statusCode());
@@ -581,6 +586,17 @@ class PosSessionIntegrationTests {
         assertEquals(5, SALE_POSTS.get());
         assertEquals("REQUIRES_REVIEW", json.readTree(send("GET", forbidden.path(), null, null).body())
                 .path("integrationStatus").asString());
+    }
+
+    // 업무 상태와 ERP 연동 상태를 같이 검색해도 해당 거래의 결과를 찾는다.
+    private void assertSaleIntegrationFilter(String integrationStatus, String transaction) throws Exception {
+        var response = send("GET", SALES + "?status=PENDING_ERP&integrationStatus=" + integrationStatus
+                + "&clientSaleId=" + transaction, null, null);
+        assertEquals(200, response.statusCode(), response.body());
+        var items = json.readTree(response.body()).path("items");
+        assertEquals(1, items.size());
+        assertEquals(integrationStatus, items.get(0).path("integrationStatus").asString());
+        assertEquals(transaction, items.get(0).path("clientSaleId").asString());
     }
 
     // 동시에 결제 버튼을 눌러도 한 결제와 한 ERP 판매 전송만 남는다.

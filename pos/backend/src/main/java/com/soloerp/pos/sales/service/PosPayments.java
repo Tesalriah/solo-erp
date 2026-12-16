@@ -99,7 +99,7 @@ public class PosPayments {
     @Transactional(readOnly = true)
     public PosPayment.Page list(long storeId, long saleId, String reference, String page, String size) {
         sales.detail(storeId, Long.toString(saleId));
-        var range = PosSaleSearch.from(null, null, null, null, page, size);
+        var range = PosSaleSearch.from(null, null, null, null, null, page, size);
         var rows = payments.list(saleId, PosPayment.validateReference(reference), range.page(), range.size());
         return new PosPayment.Page(rows.stream().limit(range.size()).toList(), range.page(), range.size(), rows.size() > range.size());
     }

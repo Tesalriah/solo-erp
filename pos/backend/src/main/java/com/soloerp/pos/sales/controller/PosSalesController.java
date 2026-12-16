@@ -61,13 +61,13 @@ public class PosSalesController {
         return cancellation.cancel(staff.scope(), PosSales.identifier(saleId), PosSaleCreate.key(key), reason);
     }
 
-    // 로그인 매장의 판매를 거래 키·상태·생성 시각 조건으로 조회한다.
+    // 로그인 매장의 판매를 거래 키·업무 및 연동 상태·생성 시각 조건으로 조회한다.
     @GetMapping
     PosSale.Page list(@AuthenticationPrincipal PosPrincipal staff, @RequestParam(required = false) String clientSaleId,
-                      @RequestParam(required = false) String status, @RequestParam(required = false) String from,
-                      @RequestParam(required = false) String to, @RequestParam(required = false) String page,
-                      @RequestParam(required = false) String size) {
-        return sales.list(staff.scope().storeId(), PosSaleSearch.from(clientSaleId, status, from, to, page, size));
+                      @RequestParam(required = false) String status, @RequestParam(required = false) String integrationStatus,
+                      @RequestParam(required = false) String from, @RequestParam(required = false) String to,
+                      @RequestParam(required = false) String page, @RequestParam(required = false) String size) {
+        return sales.list(staff.scope().storeId(), PosSaleSearch.from(clientSaleId, status, integrationStatus, from, to, page, size));
     }
 
     // POS 세션 매장에 저장된 판매 한 건과 품목의 금액 스냅샷을 반환한다.

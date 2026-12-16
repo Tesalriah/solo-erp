@@ -43,6 +43,10 @@ public class PosSaleRepository {
             sql.append(" AND status = :status");
             parameters.put("status", search.status().name());
         }
+        if (search.integrationStatus() != null) {
+            sql.append(" AND integration_status = :integrationStatus");
+            parameters.put("integrationStatus", search.integrationStatus().name());
+        }
         if (search.from() != null) {
             sql.append(" AND created_at >= :from");
             parameters.put("from", LocalDateTime.ofInstant(search.from(), ZoneOffset.UTC));
