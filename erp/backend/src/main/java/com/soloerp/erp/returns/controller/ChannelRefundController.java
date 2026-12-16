@@ -5,6 +5,8 @@ import com.soloerp.erp.catalog.dto.CatalogResponse.Page;
 import com.soloerp.erp.returns.dto.IntegratedRefund;
 import com.soloerp.erp.returns.dto.RefundConfirmation;
 import com.soloerp.erp.returns.service.ChannelRefunds;
+import com.soloerp.erp.web.TraceIdFilter;
+import jakarta.servlet.http.HttpServletResponse;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.security.access.prepost.PreAuthorize;
@@ -36,8 +38,9 @@ public class ChannelRefundController {
     @PreAuthorize("hasAuthority('SCOPE_returns:write')")
     public IntegratedRefund confirm(@AuthenticationPrincipal Jwt client, @PathVariable String returnId,
                                    @RequestHeader(name = "Idempotency-Key", required = false) String key,
-                                   @RequestBody JsonNode body) {
-        return refunds.confirm(client, returnId, key, RefundConfirmation.from(body));
+                                   @RequestBody JsonNode body, HttpServletResponse response) {
+        return refunds.confirm(client, returnId, key, RefundConfirmation.from(body),
+                response.getHeader(TraceIdFilter.TRACE_HEADER));
     }
 
     // 같은 채널의 환불 참조로 완료 결과를 조회한다.

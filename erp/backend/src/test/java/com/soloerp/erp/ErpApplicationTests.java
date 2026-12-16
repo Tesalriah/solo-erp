@@ -995,6 +995,7 @@ class ErpApplicationTests {
             assertError(channelGet(client, saleRoute + "?externalTransactionId=ONLINE-ORDER&sourceSystem=POS", shop),
                     403, "FORBIDDEN");
             assertThat(saleStock("SALE-WH", "SALE-SKU-A")).containsExactly(20, 2);
+            assertChannelAudit("shop-sales", "SALE_CONFIRM", "SALE", onlineId, List.of(confirmed));
 
             // 결제된 예약은 기한이 지나도 출고 대기 상태를 유지하며 기존 해제 경로로 취소가 가능하다.
             forceSaleExpiry(online);
@@ -1039,6 +1040,7 @@ class ErpApplicationTests {
             var saleId = sale.path("saleId").asString();
             assertThat(body(posRetry).path("saleId").asString()).isEqualTo(saleId);
             assertThat(sale.path("status").asString()).isEqualTo("COMPLETED");
+            assertChannelAudit("pos-sales", "SALE_CONFIRM", "SALE", saleId, List.of(posResponse, posRetry));
             assertThat(sale.path("recognizedAt").asString()).isEqualTo(sale.path("confirmedAt").asString());
             assertThat(sale.path("items").get(0).path("paidAmount").asString()).isEqualTo("1900");
             assertThat(saleStock("SALE-STORE", "SALE-SKU-A")).containsExactly(18, 0);
@@ -2332,7 +2334,24 @@ class ErpApplicationTests {
                     SELECT SUM(i.amount) FROM sales_return_refund_item i JOIN sales_return_refund f ON f.id=i.refund_id
                     WHERE f.external_refund_id IN ('REF-FIRST', 'REF-SECOND')
                     """).query(Integer.class).single()).isEqualTo(6000);
+            assertChannelAudit("pos-refund", "REFUND_CONFIRM", "REFUND", body(x).path("refundId").asString(), List.of(x, y));
+            assertChannelAudit("pos-refund", "REFUND_CONFIRM", "REFUND", body(completed).path("refundId").asString(), List.of(completed));
+            assertThat(jdbc.sql("SELECT COUNT(*) FROM audit_log WHERE operation=\'REFUND_CONFIRM\'").query(Long.class).single())
+                    .isEqualTo(2);
         }
+    }
+
+    // 동일 업무의 성공 응답 중 최초 반영을 담당한 요청의 추적 ID만 남아야 한다.
+    private void assertChannelAudit(String client, String operation, String type, String target,
+                                    List<HttpResponse<String>> successes) {
+        var traces = successes.stream().map(response -> response.headers().firstValue("X-Trace-Id").orElseThrow()).toList();
+        String auditTrace = jdbc.sql("""
+                SELECT trace_id FROM audit_log WHERE actor_type=\'SERVICE_CLIENT\' AND actor_identifier=:client
+                AND operation=:operation AND target_type=:type AND target_identifier=:target AND result=\'SUCCESS\'
+                AND reason IS NULL
+                """).param("client", client).param("operation", operation).param("type", type).param("target", target)
+                .query(String.class).single();
+        assertThat(auditTrace).isIn(traces);
     }
 
     private String inspectedAt(Browser staff, String csrf, String id, String key, int quantity) throws Exception {
