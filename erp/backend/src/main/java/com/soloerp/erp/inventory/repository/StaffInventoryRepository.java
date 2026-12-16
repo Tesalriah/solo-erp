@@ -114,6 +114,16 @@ public class StaffInventoryRepository {
                 .param("variant", variant).param("location", location).query(Long.class).single();
     }
 
+    // 정상 재고와 불량 재고를 한 문장에서 갱신하고 예약 수량은 보존한다.
+    public boolean addReturned(long inventory, int normal, int defective) {
+        return jdbc.sql("""
+                UPDATE inventory SET on_hand_quantity = on_hand_quantity + :normal,
+                    defective_quantity = defective_quantity + :defective
+                WHERE id = :id AND on_hand_quantity <= 2147483647 - :normal
+                    AND defective_quantity <= 2147483647 - :defective
+                """).param("id", inventory).param("normal", normal).param("defective", defective).update() == 1;
+    }
+
     public boolean addOnHand(long inventory, int quantity) {
         return jdbc.sql("""
                 UPDATE inventory SET on_hand_quantity=on_hand_quantity+:quantity

@@ -2220,6 +2220,66 @@ class ErpApplicationTests {
         }
     }
 
+    // ERP 검수는 담당 장소의 정상·불량 수량과 직원 이력을 한 번만 확정한다.
+    @Test
+    void inspectsReturnsOnceWithSeparateNormalAndDefectiveStock() throws Exception {
+        seedReturnSales();
+        var pos = serviceJwtTokens.issue("inspection-channel", List.of("returns:read", "returns:write"),
+                List.of("RET-STORE"), "POS");
+        String channel = "/api/v1/returns";
+        String adminPath = "/api/v1/admin/returns";
+        var role = jdbc.sql("SELECT CAST(id AS CHAR) FROM `role` WHERE code='INVENTORY_OPERATOR'").query(String.class).single();
+        try (var http = HttpClient.newHttpClient(); var admin = new Browser(); var staff = new Browser();
+             var outsider = new Browser(); var workers = Executors.newVirtualThreadPerTaskExecutor()) {
+            String adminCsrf = loginAdmin(admin);
+            var employeeId = transferEmployee(admin, adminCsrf, staff, "ret-inspector", "RET-STORE", List.of(role));
+            transferEmployee(admin, adminCsrf, outsider, "ret-other-inspector", "RET-WH", List.of(role));
+            var created = reservationRequest(http, "POST", channel, pos, "return-inspection-request",
+                    returnInput("RET-ORDER-P", "RET-INSPECT", "2025-01-02T00:00:00Z", 3));
+            assertThat(created.statusCode()).isEqualTo(201);
+            String id = body(created).path("returnId").asString();
+            String action = adminPath + "/" + id + "/inspections";
+            String csrf = csrf(staff);
+            var result = """
+                    {"items":[{"externalItemId":"ITEM-RET","normalQuantity":1,"defectiveQuantity":1}],"note":"스냅샷 검수"}
+                    """;
+            assertError(staff.send("POST", action, null, result, "inspect-csrf"), 403, "CSRF_INVALID");
+            assertError(admin.send("POST", action, adminCsrf, result, "inspect-admin"), 403, "FORBIDDEN");
+            assertError(outsider.send("POST", action, csrf(outsider), result, "inspect-other"), 404, "NOT_FOUND");
+            assertError(outsider.send("GET", adminPath + "?locationId=RET-STORE", null, null), 403, "FORBIDDEN");
+            assertError(staff.send("POST", action, csrf, result.replace("\"normalQuantity\":1", "\"normalQuantity\":3"),
+                    "inspect-exceeds"), 409, "QUANTITY_LIMIT_EXCEEDED");
+
+            var first = workers.submit(() -> staff.send("POST", action, csrf, result, "inspect-first"));
+            var second = workers.submit(() -> staff.send("POST", action, csrf, result, "inspect-second"));
+            var a = first.get();
+            var b = second.get();
+            assertThat(List.of(a.statusCode(), b.statusCode())).containsExactly(200, 200);
+            assertThat(body(a)).isEqualTo(body(b));
+            assertThat(body(a).path("status").asString()).isEqualTo("INSPECTED");
+            assertThat(body(a).path("items").get(0).path("defectiveQuantity").asInt()).isEqualTo(1);
+            assertError(staff.send("POST", action, csrf, result.replace("\"normalQuantity\":1", "\"normalQuantity\":2"),
+                    "inspect-changed"), 409, "IDEMPOTENCY_CONFLICT");
+
+            assertThat(saleStock("RET-STORE", "RET-SKU")).containsExactly(10, 0);
+            assertThat(saleStock("RET-WH", "RET-SKU")).containsExactly(9, 0);
+            assertThat(jdbc.sql("""
+                    SELECT defective_after-defective_before FROM inventory_history WHERE event_type='RETURN_INSPECT'
+                    AND reference_id=:id AND actor_employee_id=:worker
+                    """).param("id", id).param("worker", Long.parseLong(employeeId)).query(Integer.class).list()).containsExactly(1);
+            assertThat(jdbc.sql("""
+                    SELECT COUNT(*) FROM audit_log WHERE operation='RETURN_INSPECT' AND target_identifier=:id
+                    """).param("id", id).query(Long.class).single()).isEqualTo(1L);
+            assertThat(body(staff.send("GET", adminPath + "?status=INSPECTED&sourceSystem=POS", null, null))
+                    .path("items").get(0)).isEqualTo(body(a));
+            assertThat(body(channelGet(http, channel + "/" + id, pos))).isEqualTo(body(a));
+
+            var remainder = reservationRequest(http, "POST", channel, pos, "remaining-after-inspect",
+                    returnInput("RET-ORDER-P", "RET-INSPECT-REMAINDER", "2025-01-03T00:00:00Z", 1));
+            assertThat(remainder.statusCode()).isEqualTo(201);
+        }
+    }
+
     private Map<String, ?> returnInput(String sale, String reference, String date, int quantity) {
         return Map.of("externalReturnId", reference, "externalTransactionId", sale, "requestedAt", date,
                 "items", List.of(Map.of("externalItemId", "item-ret", "quantity", quantity)));
@@ -2232,6 +2292,10 @@ class ErpApplicationTests {
                 WHERE r.external_return_id LIKE 'RET-%'
                 """).update();
         jdbc.sql("DELETE FROM sales_return WHERE external_return_id LIKE 'RET-%'").update();
+        jdbc.sql("""
+                UPDATE inventory i JOIN product_variant v ON v.id=i.product_variant_id
+                SET i.on_hand_quantity=9, i.defective_quantity=0 WHERE v.sku_code='RET-SKU'
+                """).update();
         if (jdbc.sql("SELECT EXISTS(SELECT 1 FROM sales WHERE external_transaction_id='RET-ORDER-P')")
                 .query(Boolean.class).single()) {
             return;
