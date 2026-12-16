@@ -57,7 +57,7 @@ public class ErpSecurityConfiguration {
                 .logout(AbstractHttpConfigurer::disable)
                 .authorizeHttpRequests(auth -> auth
                         .dispatcherTypeMatchers(DispatcherType.ERROR).permitAll()
-                        .requestMatchers(HttpMethod.GET, "/api/v1/auth/csrf", "/actuator", "/actuator/health",
+                        .requestMatchers(HttpMethod.GET, "/api/v1/auth/csrf", "/actuator", "/actuator/health", "/livez", "/readyz",
                                 "/swagger-ui.html", "/swagger-ui/**", "/v3/api-docs", "/v3/api-docs/**",
                                 "/v3/api-docs.yaml").permitAll()
                         // 세션 없이 로그인할 수 있지만 CSRF 필터의 검증은 적용된다.
