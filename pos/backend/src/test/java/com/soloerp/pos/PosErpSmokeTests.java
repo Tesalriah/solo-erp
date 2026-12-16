@@ -1,0 +1,278 @@
+package com.soloerp.pos;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.net.CookieManager;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.KeyPairGenerator;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Base64;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+import java.util.regex.Pattern;
+
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.junit.jupiter.api.io.TempDir;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.jdbc.datasource.DriverManagerDataSource;
+import org.testcontainers.junit.jupiter.Container;
+import org.testcontainers.junit.jupiter.Testcontainers;
+import org.testcontainers.mysql.MySQLContainer;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.json.JsonMapper;
+
+@Testcontainers
+@EnabledIfEnvironmentVariable(named = "SOLOERP_ERP_SMOKE_JAR", matches = ".+")
+class PosErpSmokeTests {
+    private static final String STAFF = "fixture-staff";
+    private static final String SECRET = UUID.randomUUID().toString();
+    private static final Pattern SERVER_PORT = Pattern.compile("Tomcat started on port ([0-9]+)");
+    private final JsonMapper json = new JsonMapper();
+    private final List<Process> processes = new ArrayList<>();
+
+    @TempDir
+    Path tmp;
+
+    @Container
+    static final MySQLContainer ERP_DB = new MySQLContainer("mysql:8.4").withDatabaseName("erp_e2e");
+
+    @Container
+    static final MySQLContainer POS_DB = new MySQLContainer("mysql:8.4").withDatabaseName("pos_e2e");
+
+    @AfterEach
+    void stopServices() throws InterruptedException {
+        for (var process : processes.reversed()) {
+            process.destroy();
+            if (!process.waitFor(8, TimeUnit.SECONDS)) {
+                process.destroyForcibly();
+                assertTrue(process.waitFor(8, TimeUnit.SECONDS), "테스트에서 실행한 JVM 종료");
+            }
+        }
+    }
+
+    // 실제 ERP·POS, 독립 MySQL 두 개, OAuth2·세션·CSRF를 거쳐 재고·매출·검수 원장을 함께 검증한다.
+    @Test
+    void sellsAndInspectsAPartialReturnAcrossRealServices() throws Exception {
+        var key = KeyPairGenerator.getInstance("RSA");
+        key.initialize(2048);
+        String privateKey = Base64.getEncoder().encodeToString(key.generateKeyPair().getPrivate().getEncoded());
+        var erp = start("erp", Path.of(System.getenv("SOLOERP_ERP_SMOKE_JAR")), ERP_DB, Map.of(
+                "SPRING_PROFILES_ACTIVE", "local-employee-bootstrap", "ERP_BOOTSTRAP_LOGIN_ID", "fixture-admin",
+                "ERP_BOOTSTRAP_PASSWORD", SECRET, "ERP_INTEGRATION_JWT_ISSUER", "https://erp.smoke.invalid",
+                "ERP_INTEGRATION_JWT_PRIVATE_KEY", privateKey, "ERP_SESSION_COOKIE_SECURE", "false"));
+        var erpDb = jdbc(ERP_DB);
+        var hash = erpDb.sql("SELECT password_hash FROM user_account WHERE login_id='fixture-admin'").query(String.class).single();
+        seedErp(erpDb, hash);
+        var pos = start("pos", Path.of("build/libs/app.jar"), POS_DB, Map.of(
+                "SPRING_PROFILES_ACTIVE", "", "ERP_API_URL", erp.base().toString(), "ERP_POS_CLIENT_ID", "smoke-pos",
+                "ERP_POS_CLIENT_SECRET", SECRET, "POS_SESSION_COOKIE_SECURE", "false"));
+        var posDb = jdbc(POS_DB);
+        seedPos(posDb, hash);
+        var posCsrf = login(pos);
+        var erpCsrf = login(erp);
+
+        var products = call(pos, "GET", "/api/v1/products?barcode=9900000000011", 200, null, null, null);
+        assertEquals("TS-SMOKE", products.path("items").get(0).path("skus").get(0).path("skuId").asString());
+        assertEquals(15, call(pos, "GET", "/api/v1/inventories/TS-SMOKE", 200, null, null, null)
+                .path("availableQuantity").asInt());
+        var sale = call(pos, "POST", "/api/v1/sales", 201, posCsrf, "sale-key", """
+                {"clientSaleId":"SMOKE-SALE","terminalId":"SMOKE-TERMINAL","items":[{"skuId":"TS-SMOKE","quantity":2}]}
+                """);
+        String salePath = "/api/v1/sales/" + sale.path("saleId").asString();
+        assertEquals(List.of(15, 2, 0), stock(erpDb, "SMOKE-STORE"));
+        call(pos, "POST", salePath + "/payments", 201, posCsrf, "pay-key", """
+                {"clientPaymentId":"SMOKE-PAYMENT"}
+                """);
+        var receipt = call(pos, "GET", salePath + "/receipt", 200, null, null, null);
+        assertEquals("40000", receipt.path("paidAmount").asString());
+        assertEquals(List.of(13, 0, 0), stock(erpDb, "SMOKE-STORE"));
+        assertEquals(List.of(21, 0, 0), stock(erpDb, "SMOKE-OTHER"));
+        assertEquals(1, erpDb.sql("""
+                SELECT COUNT(*) FROM sales WHERE source_system='POS' AND external_transaction_id='SMOKE-SALE'
+                AND recognized_at IS NOT NULL
+                """).query(Integer.class).single());
+        assertEquals("CONSUMED", erpDb.sql("""
+                SELECT status FROM inventory_reservation WHERE source_system='POS' AND external_transaction_id='SMOKE-SALE'
+                """).query(String.class).single());
+        assertEquals("COMPLETED", posDb.sql("SELECT status FROM sales WHERE external_transaction_id='SMOKE-SALE'")
+                .query(String.class).single());
+
+        var returned = call(pos, "POST", salePath + "/returns", 201, posCsrf, "return-key", """
+                {"clientReturnId":"SMOKE-RETURN","items":[{"externalItemId":"LINE-1","quantity":1}]}
+                """);
+        assertEquals("REQUESTED", returned.path("status").asString());
+        assertEquals(List.of(13, 0, 0), stock(erpDb, "SMOKE-STORE"));
+        String erpReturn = posDb.sql("SELECT erp_return_reference FROM sales_return WHERE return_reference='SMOKE-RETURN'")
+                .query(String.class).single();
+        call(erp, "POST", "/api/v1/admin/returns/" + erpReturn + "/inspections", 200, erpCsrf, "inspect-key", """
+                {"items":[{"externalItemId":"LINE-1","normalQuantity":0,"defectiveQuantity":1}]}
+                """);
+        var inspected = call(pos, "GET", salePath + "/returns/" + returned.path("returnId").asString(),
+                200, null, null, null);
+        assertEquals("INSPECTED", inspected.path("status").asString());
+        assertEquals(1, inspected.path("items").get(0).path("defectiveQuantity").asInt());
+        assertEquals(List.of(13, 0, 1), stock(erpDb, "SMOKE-STORE"));
+        assertEquals(List.of(21, 0, 0), stock(erpDb, "SMOKE-OTHER"));
+        assertEquals(1, erpDb.sql("""
+                SELECT COUNT(*) FROM inventory_history WHERE reference_id=:reference AND event_type='RETURN_INSPECT'
+                """).param("reference", erpReturn).query(Integer.class).single());
+        assertEquals(1, posDb.sql("SELECT defective_quantity FROM sales_return_item").query(Integer.class).single());
+    }
+
+    private Site start(String name, Path jar, MySQLContainer database, Map<String, String> config) throws Exception {
+        var file = jar.toAbsolutePath();
+        assertTrue(Files.isRegularFile(file), "실행 JAR " + file);
+        var log = tmp.resolve(name + ".log");
+        var java = Path.of(System.getProperty("java.home"), "bin", "java").toString();
+        var builder = new ProcessBuilder(java, "-jar", file.toString()).directory(tmp.toFile())
+                .redirectErrorStream(true).redirectOutput(log.toFile());
+        var env = builder.environment();
+        env.put("SERVER_PORT", "0");
+        env.put("SERVER_ADDRESS", "127.0.0.1");
+        env.put("SPRING_DATASOURCE_URL", utcUrl(database));
+        env.put("SPRING_DATASOURCE_USERNAME", database.getUsername());
+        env.put("SPRING_DATASOURCE_PASSWORD", database.getPassword());
+        env.putAll(config);
+        var process = builder.start();
+        processes.add(process);
+        var deadline = System.nanoTime() + Duration.ofSeconds(75).toNanos();
+        while (System.nanoTime() < deadline && process.isAlive()) {
+            var match = SERVER_PORT.matcher(Files.readString(log));
+            if (match.find()) {
+                var site = new Site(URI.create("http://127.0.0.1:" + match.group(1)),
+                        HttpClient.newBuilder().cookieHandler(new CookieManager()).build());
+                // 로그 출력 직후에도 Actuator가 실제로 요청을 받는지 확인한다.
+                var req = HttpRequest.newBuilder(site.base().resolve("/actuator/health")).timeout(Duration.ofSeconds(2)).build();
+                try {
+                    var health = site.client().send(req, HttpResponse.BodyHandlers.ofString());
+                    if (health.statusCode() == 200) {
+                        if ("erp".equals(name) && !jdbc(database).sql("""
+                                SELECT EXISTS(SELECT 1 FROM user_account WHERE login_id='fixture-admin')
+                                """).query(Boolean.class).single()) {
+                            Thread.sleep(200);
+                            continue;
+                        }
+                        return site;
+                    }
+                } catch (java.io.IOException starting) {
+                    // 기동 중에는 짧게 기다렸다가 동일 헬스체크를 실행한다.
+                }
+            }
+            Thread.sleep(200);
+        }
+        var diagnostics = Files.readAllLines(log).stream()
+                .filter(line -> line.contains("ERROR") || line.contains("Exception:") || line.contains("required"))
+                .limit(12).map(line -> line.replace(SECRET, "<redacted>")
+                        .replace(database.getPassword(), "<redacted>"))
+                .toList();
+        throw new IllegalStateException(name + " 테스트 서비스 기동 실패 " + diagnostics);
+    }
+
+    private String login(Site site) throws Exception {
+        var path = "/api/v1/auth/csrf";
+        var token = call(site, "GET", path, 200, null, null, null).path("token").asString();
+        call(site, "POST", "/api/v1/auth/sessions", 200, token, null,
+                json.writeValueAsString(Map.of("loginId", STAFF, "password", SECRET)));
+        return call(site, "GET", path, 200, null, null, null).path("token").asString();
+    }
+
+    private JsonNode call(Site site, String method, String path, int status, String csrf, String key, String body)
+            throws Exception {
+        var req = HttpRequest.newBuilder(site.base().resolve(path)).timeout(Duration.ofSeconds(30));
+        if (csrf != null) {
+            req.header("X-CSRF-Token", csrf);
+        }
+        if (key != null) {
+            req.header("Idempotency-Key", key);
+        }
+        if (body != null) {
+            req.header("Content-Type", "application/json");
+        }
+        var response = site.client().send(req.method(method, body == null ? HttpRequest.BodyPublishers.noBody()
+                : HttpRequest.BodyPublishers.ofString(body)).build(), HttpResponse.BodyHandlers.ofString());
+        assertEquals(status, response.statusCode(), method + " " + path + " " + response.body());
+        return json.readTree(response.body());
+    }
+
+    private static JdbcClient jdbc(MySQLContainer database) {
+        return JdbcClient.create(new DriverManagerDataSource(utcUrl(database), database.getUsername(), database.getPassword()));
+    }
+
+    private static String utcUrl(MySQLContainer database) {
+        String url = database.getJdbcUrl();
+        return url + (url.contains("?") ? "&" : "?") + "connectionTimeZone=UTC&forceConnectionTimeZoneToSession=true";
+    }
+
+    private static List<Integer> stock(JdbcClient erpDb, String place) {
+        return erpDb.sql("""
+                SELECT i.on_hand_quantity,i.reserved_quantity,i.defective_quantity FROM inventory i
+                JOIN location l ON l.id=i.location_id JOIN product_variant v ON v.id=i.product_variant_id
+                WHERE l.code=:place AND v.sku_code='TS-SMOKE'
+                """).param("place", place).query((row, index) -> List.of(row.getInt(1), row.getInt(2), row.getInt(3))).single();
+    }
+
+    private static void seedErp(JdbcClient db, String hash) {
+        db.sql("INSERT INTO location (code,name,type) VALUES ('SMOKE-STORE','검증 매장','STORE'),('SMOKE-OTHER','다른 매장','STORE')")
+                .update();
+        db.sql("""
+                INSERT INTO employee (code,name,employment_status,location_id)
+                SELECT 'SMOKE-STAFF','연동 검증 직원','ACTIVE',id FROM location WHERE code='SMOKE-STORE'
+                """).update();
+        db.sql("""
+                INSERT INTO user_account (employee_id,login_id,password_hash)
+                SELECT id,:login,:hash FROM employee WHERE code='SMOKE-STAFF'
+                """).param("login", STAFF).param("hash", hash).update();
+        db.sql("""
+                INSERT INTO employee_role (employee_id,role_id)
+                SELECT e.id,r.id FROM employee e CROSS JOIN `role` r WHERE e.code='SMOKE-STAFF' AND r.code='INVENTORY_OPERATOR'
+                """).update();
+        db.sql("INSERT INTO category (code,name) VALUES ('SMOKE-CATEGORY','연동 검증 분류')").update();
+        db.sql("INSERT INTO product (name,category_id) SELECT '연동 검증 티셔츠',id FROM category WHERE code='SMOKE-CATEGORY'").update();
+        db.sql("""
+                INSERT INTO product_variant (product_id,sku_code,barcode,color,size,purchase_cost,base_price)
+                SELECT id,'TS-SMOKE','9900000000011','네이비','M',12000,20000 FROM product WHERE name='연동 검증 티셔츠'
+                """).update();
+        db.sql("""
+                INSERT INTO inventory (product_variant_id,location_id,on_hand_quantity)
+                SELECT v.id,l.id,IF(l.code='SMOKE-STORE',15,21) FROM product_variant v CROSS JOIN location l
+                WHERE v.sku_code='TS-SMOKE' AND l.code IN ('SMOKE-STORE','SMOKE-OTHER')
+                """).update();
+        db.sql("""
+                INSERT INTO integration_client (client_id,secret_hash,source_system) VALUES ('smoke-pos',:hash,'POS')
+                """).param("hash", hash).update();
+        for (String scope : List.of("pos-staff:read", "catalog:read", "inventory:read", "reservations:write",
+                "sales:write", "sales:read", "returns:write", "returns:read")) {
+            db.sql("""
+                    INSERT INTO integration_client_scope (integration_client_id,scope)
+                    SELECT id,:scope FROM integration_client WHERE client_id='smoke-pos'
+                    """).param("scope", scope).update();
+        }
+        db.sql("""
+                INSERT INTO integration_client_location (integration_client_id,location_id)
+                SELECT c.id,l.id FROM integration_client c CROSS JOIN location l
+                WHERE c.client_id='smoke-pos' AND l.code='SMOKE-STORE'
+                """).update();
+    }
+
+    private static void seedPos(JdbcClient db, String hash) {
+        db.sql("INSERT INTO store (id,code,name,erp_location_code) VALUES (1,'SMOKE-STORE','검증 매장','SMOKE-STORE')").update();
+        db.sql("INSERT INTO terminal (store_id,code) VALUES (1,'SMOKE-TERMINAL')").update();
+        db.sql("INSERT INTO employee (id,erp_employee_code,store_id) VALUES (1,'SMOKE-STAFF',1)").update();
+        db.sql("INSERT INTO user_account (employee_id,login_id,password_hash) VALUES (1,:login,:hash)")
+                .param("login", STAFF).param("hash", hash).update();
+    }
+
+    private record Site(URI base, HttpClient client) {
+    }
+}
