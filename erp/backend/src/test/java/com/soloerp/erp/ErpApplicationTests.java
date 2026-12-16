@@ -2146,6 +2146,134 @@ class ErpApplicationTests {
         }
     }
 
+    // 반품 접수는 채널·장소와 정확한 7일 기한을 확인하며 재고를 변경하지 않는다.
+    @Test
+    void limitsReturnIntakeToOriginalChannelStoreAndSevenDays() throws Exception {
+        seedReturnSales();
+        String path = "/api/v1/returns";
+        var scope = List.of("returns:read", "returns:write");
+        var pos = serviceJwtTokens.issue("pos-return", scope, List.of("RET-STORE"), "POS");
+        var other = serviceJwtTokens.issue("pos-return-other", scope, List.of("HQ"), "POS");
+        var shop = serviceJwtTokens.issue("shop-return", scope, List.of("RET-WH"), "SHOP");
+        var readOnly = serviceJwtTokens.issue("pos-return-reader", List.of("returns:read"), List.of("RET-STORE"), "POS");
+        try (var http = HttpClient.newHttpClient(); var staff = new Browser()) {
+            var original = returnInput("RET-ORDER-P", "RET-P-A", "2025-01-08T00:00:00Z", 1);
+            assertError(reservationRequest(http, "POST", path, other, "wrong-store-ret", original), 403, "FORBIDDEN");
+            assertError(reservationRequest(http, "POST", path, readOnly, "read-only-ret", original), 403, "FORBIDDEN");
+            assertError(reservationRequest(http, "POST", path, pos, "too-late-ret",
+                    returnInput("RET-ORDER-P", "RET-P-LATE", "2025-01-08T00:00:00.000001Z", 1)),
+                    409, "RETURN_WINDOW_EXPIRED");
+            assertError(reservationRequest(http, "POST", path, shop, "shop-unshipped",
+                    returnInput("RET-ORDER-OPEN", "RET-S-OPEN", "2025-01-03T00:00:00Z", 1)),
+                    409, "STATE_CONFLICT");
+
+            var first = reservationRequest(http, "POST", path, pos, "return-pos-a", original);
+            assertThat(first.statusCode()).isEqualTo(201);
+            var result = body(first);
+            assertThat(result.path("status").asString()).isEqualTo("REQUESTED");
+            assertThat(result.path("locationId").asString()).isEqualTo("RET-STORE");
+            var returnId = result.path("returnId").asString();
+            assertThat(body(channelGet(http, path + "/" + returnId, pos))).isEqualTo(result);
+            assertThat(body(channelGet(http, path + "?externalReturnId=RET-P-A", readOnly)).path("items").get(0))
+                    .isEqualTo(result);
+            assertError(channelGet(http, path + "/" + returnId, other), 404, "NOT_FOUND");
+            assertError(channelGet(http, path + "/" + returnId, shop), 404, "NOT_FOUND");
+            loginAdmin(staff);
+            assertError(staff.send("GET", path + "/" + returnId, null, null), 401, "UNAUTHENTICATED");
+            var shopReturn = reservationRequest(http, "POST", path, shop, "shop-return-ready",
+                    returnInput("RET-ORDER-S", "RET-S-A", "2025-01-10T00:00:00Z", 1));
+            assertThat(shopReturn.statusCode()).isEqualTo(201);
+            assertThat(body(shopReturn).path("locationId").asString()).isEqualTo("RET-WH");
+            assertThat(saleStock("RET-STORE", "RET-SKU")).containsExactly(9, 0);
+            assertThat(saleStock("RET-WH", "RET-SKU")).containsExactly(9, 0);
+        }
+    }
+
+    // 서로 다른 반품 ID의 동시 접수에도 원판매 수량을 넘지 않고 유실 응답은 기존 반품을 복구한다.
+    @Test
+    void serializesReturnQuantitiesAndPreservesBusinessIdempotency() throws Exception {
+        seedReturnSales();
+        String path = "/api/v1/returns";
+        var pos = serviceJwtTokens.issue("pos-return-limits", List.of("returns:read", "returns:write"),
+                List.of("RET-STORE"), "POS");
+        try (var http = HttpClient.newHttpClient(); var pool = Executors.newVirtualThreadPerTaskExecutor()) {
+            var first = returnInput("RET-ORDER-P", "RET-P-FIRST", "2025-01-02T00:00:00Z", 1);
+            var accepted = reservationRequest(http, "POST", path, pos, "same-return", first);
+            assertThat(accepted.statusCode()).isEqualTo(201);
+            assertThat(body(reservationRequest(http, "POST", path, pos, "same-return", first))).isEqualTo(body(accepted));
+            jdbc.sql("DELETE FROM idempotency_record WHERE operation='RETURN_CREATE' AND idempotency_key='same-return'").update();
+            assertThat(body(reservationRequest(http, "POST", path, pos, "new-key", first))).isEqualTo(body(accepted));
+            assertError(reservationRequest(http, "POST", path, pos, "different-key-conflict",
+                    returnInput("RET-ORDER-P", "RET-P-FIRST", "2025-01-02T00:00:00Z", 2)), 409, "IDEMPOTENCY_CONFLICT");
+            var a = pool.submit(() -> reservationRequest(http, "POST", path, pos, "concurrent-a",
+                    returnInput("RET-ORDER-P", "RET-P-B", "2025-01-02T00:00:00Z", 2)));
+            var b = pool.submit(() -> reservationRequest(http, "POST", path, pos, "concurrent-b",
+                    returnInput("RET-ORDER-P", "RET-P-C", "2025-01-02T00:00:00Z", 2)));
+            var x = a.get();
+            var y = b.get();
+            assertThat(List.of(x.statusCode(), y.statusCode())).containsExactlyInAnyOrder(201, 409);
+            assertError(x.statusCode() == 409 ? x : y, 409, "QUANTITY_LIMIT_EXCEEDED");
+            assertThat(jdbc.sql("""
+                    SELECT SUM(i.requested_quantity) FROM sales_return_item i JOIN sales_item s ON s.id=i.sales_item_id
+                    JOIN sales sale ON sale.id=s.sales_id WHERE sale.external_transaction_id='RET-ORDER-P'
+                    """).query(Integer.class).single()).isEqualTo(3);
+        }
+    }
+
+    private Map<String, ?> returnInput(String sale, String reference, String date, int quantity) {
+        return Map.of("externalReturnId", reference, "externalTransactionId", sale, "requestedAt", date,
+                "items", List.of(Map.of("externalItemId", "item-ret", "quantity", quantity)));
+    }
+
+    private void seedReturnSales() {
+        // 반품 테스트마다 같은 원거래를 재사용하되 이전 테스트의 반품 신청은 격리 테스트 DB에서 제거한다.
+        jdbc.sql("""
+                DELETE i FROM sales_return_item i JOIN sales_return r ON r.id=i.sales_return_id
+                WHERE r.external_return_id LIKE 'RET-%'
+                """).update();
+        jdbc.sql("DELETE FROM sales_return WHERE external_return_id LIKE 'RET-%'").update();
+        if (jdbc.sql("SELECT EXISTS(SELECT 1 FROM sales WHERE external_transaction_id='RET-ORDER-P')")
+                .query(Boolean.class).single()) {
+            return;
+        }
+        jdbc.sql("""
+                INSERT INTO location (code,name,type) VALUES ('RET-STORE','반품 매장','STORE'), ('RET-WH','반품 센터','WAREHOUSE')
+                """).update();
+        jdbc.sql("INSERT INTO category (code,name) VALUES ('RET-CAT','반품 상품군')").update();
+        jdbc.sql("INSERT INTO product (name,category_id) SELECT '반품 검증 상품',id FROM category WHERE code='RET-CAT'").update();
+        jdbc.sql("""
+                INSERT INTO product_variant (product_id,sku_code,color,size,purchase_cost,base_price)
+                SELECT id,'RET-SKU','네이비','M',1000,2000 FROM product WHERE name='반품 검증 상품'
+                """).update();
+        jdbc.sql("""
+                INSERT INTO inventory (product_variant_id,location_id,on_hand_quantity)
+                SELECT v.id,l.id,9 FROM product_variant v CROSS JOIN location l
+                WHERE v.sku_code='RET-SKU' AND l.code IN ('RET-STORE','RET-WH')
+                """).update();
+        jdbc.sql("""
+                INSERT INTO inventory_reservation (reservation_code,source_system,external_transaction_id,location_id,status,created_at)
+                SELECT CONCAT('RSV-',data.external_id),data.source,data.external_id,l.id,data.status,'2025-01-01 00:00:00'
+                FROM location l JOIN (
+                    SELECT 'RET-ORDER-P' external_id,'POS' source,'RET-STORE' code,'CONSUMED' status
+                    UNION ALL SELECT 'RET-ORDER-S','SHOP','RET-WH','CONSUMED'
+                    UNION ALL SELECT 'RET-ORDER-OPEN','SHOP','RET-WH','CONFIRMED'
+                ) data ON data.code=l.code
+                """).update();
+        jdbc.sql("""
+                INSERT INTO sales (sale_code,source_system,external_transaction_id,location_id,reservation_id,confirmed_at,shipped_at)
+                SELECT CONCAT('SAL-',external_transaction_id),source_system,external_transaction_id,location_id,id,
+                    '2025-01-01 00:00:00',IF(external_transaction_id='RET-ORDER-S','2025-01-03 00:00:00',NULL)
+                FROM inventory_reservation WHERE external_transaction_id IN ('RET-ORDER-P','RET-ORDER-S','RET-ORDER-OPEN')
+                """).update();
+        jdbc.sql("""
+                INSERT INTO sales_item (sales_id,product_variant_id,external_item_id,sku_code,product_name,quantity,
+                    unit_price,discount_amount,paid_amount)
+                SELECT s.id,v.id,'ITEM-RET','RET-SKU','반품 검증 상품',3,2000,0,6000
+                FROM sales s CROSS JOIN product_variant v WHERE s.external_transaction_id LIKE 'RET-ORDER-%'
+                AND v.sku_code='RET-SKU'
+                """).update();
+    }
+
     private HttpResponse<String> channelGet(HttpClient client, String path, String token) throws Exception {
         return client.send(HttpRequest.newBuilder(uri(path)).header("Authorization", "Bearer " + token).GET().build(),
                 HttpResponse.BodyHandlers.ofString());
