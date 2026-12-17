@@ -1,0 +1,140 @@
+x-monitoring-health: &monitoring-health
+  test: ["CMD", "curl", "--fail", "--silent", "http://127.0.0.1:8080/readyz"]
+
+x-monitoring-app: &monitoring-app
+  SPRING_CONFIG_IMPORT: "configtree:/run/secrets/"
+
+services:
+  erp-backend:
+    environment:
+      <<: *monitoring-app
+      SPRING_PROFILES_INCLUDE: erp-metrics
+      ERP_METRICS_ADDRESS: ${ERP_METRICS_ADDRESS:-10.77.24.10}
+      ERP_METRICS_USERNAME: soloerp-scrape
+    secrets:
+      - source: erp_metrics_password
+        target: ERP_METRICS_PASSWORD
+    healthcheck: *monitoring-health
+    networks:
+      erp-app: {}
+      erp-data: {}
+      integration: {}
+      monitoring-scrape:
+        ipv4_address: ${ERP_METRICS_ADDRESS:-10.77.24.10}
+        aliases: [erp-metrics]
+
+  pos-backend:
+    environment:
+      <<: *monitoring-app
+      SPRING_PROFILES_INCLUDE: pos-metrics
+      POS_METRICS_ADDRESS: ${POS_METRICS_ADDRESS:-10.77.24.11}
+      POS_METRICS_USERNAME: soloerp-scrape
+    secrets:
+      - source: pos_metrics_password
+        target: POS_METRICS_PASSWORD
+    healthcheck: *monitoring-health
+    networks:
+      pos-app: {}
+      pos-data: {}
+      integration: {}
+      monitoring-scrape:
+        ipv4_address: ${POS_METRICS_ADDRESS:-10.77.24.11}
+        aliases: [pos-metrics]
+
+  shop-backend:
+    environment:
+      <<: *monitoring-app
+      SPRING_PROFILES_INCLUDE: shop-metrics
+      SHOP_METRICS_ADDRESS: ${SHOP_METRICS_ADDRESS:-10.77.24.12}
+      SHOP_METRICS_USERNAME: soloerp-scrape
+    secrets:
+      - source: shop_metrics_password
+        target: SHOP_METRICS_PASSWORD
+    healthcheck: *monitoring-health
+    networks:
+      shop-app: {}
+      shop-data: {}
+      integration: {}
+      monitoring-scrape:
+        ipv4_address: ${SHOP_METRICS_ADDRESS:-10.77.24.12}
+        aliases: [shop-metrics]
+
+  prometheus:
+    image: prom/prometheus:v3.13.7
+    profiles: [monitoring]
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=7d
+    ports:
+      - "127.0.0.1:${PROMETHEUS_PORT:-9090}:9090"
+    volumes:
+      - ./infrastructure/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    secrets: [erp_metrics_password, pos_metrics_password, shop_metrics_password]
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9090/-/ready"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    depends_on:
+      erp-backend:
+        condition: service_healthy
+      pos-backend:
+        condition: service_healthy
+      shop-backend:
+        condition: service_healthy
+    networks: [monitoring-scrape, monitoring-ui]
+
+  grafana:
+    image: grafana/grafana:13.4.0-ubuntu
+    entrypoint: ["/bin/sh", "/etc/soloerp/restrict-dashboard.sh"]
+    profiles: [monitoring]
+    ports:
+      - "127.0.0.1:${GRAFANA_PORT:-3003}:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_OPERATOR_USERNAME:-soloerp-operator}
+      GF_SECURITY_ADMIN_PASSWORD__FILE: /run/secrets/grafana_operator_password
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+    secrets: [grafana_operator_password]
+    volumes:
+      - ./infrastructure/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./infrastructure/grafana/restrict-dashboard.sh:/etc/soloerp/restrict-dashboard.sh:ro
+      - ./infrastructure/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    healthcheck:
+      test: ["CMD-SHELL", "test -f /tmp/soloerp-dashboard-restricted && curl --fail --silent http://127.0.0.1:3000/api/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    depends_on:
+      prometheus:
+        condition: service_healthy
+    networks: [monitoring-ui]
+
+
+networks:
+  monitoring-scrape:
+    internal: true
+    ipam:
+      config:
+        - subnet: ${SOLOERP_MONITORING_SUBNET:-10.77.24.0/24}
+  monitoring-ui: {}
+
+secrets:
+  erp_metrics_password:
+    environment: ERP_METRICS_PASSWORD
+  pos_metrics_password:
+    environment: POS_METRICS_PASSWORD
+  shop_metrics_password:
+    environment: SHOP_METRICS_PASSWORD
+  grafana_operator_password:
+    environment: GRAFANA_OPERATOR_PASSWORD
+
+volumes:
+  prometheus-data: {}
+  grafana-data: {}

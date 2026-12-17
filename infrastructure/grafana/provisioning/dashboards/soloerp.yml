@@ -1,0 +1,12 @@
+apiVersion: 1
+
+providers:
+  - name: SOLOERP
+    orgId: 1
+    folder: SOLOERP
+    folderUid: soloerp-ops-folder
+    type: file
+    disableDeletion: true
+    allowUiUpdates: false
+    options:
+      path: /var/lib/grafana/dashboards
