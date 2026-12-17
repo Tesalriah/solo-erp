@@ -65,7 +65,7 @@ public class PosSecurityConfiguration {
                 .authorizeHttpRequests(auth -> auth
                         .dispatcherTypeMatchers(DispatcherType.ERROR).permitAll()
                         .requestMatchers(CSRF, LOGIN).permitAll()
-                        .requestMatchers(HttpMethod.GET, "/actuator", "/actuator/health").permitAll()
+                        .requestMatchers(HttpMethod.GET, "/actuator", "/actuator/health", "/livez", "/readyz").permitAll()
                         .requestMatchers(POS_API).authenticated()
                         .anyRequest().denyAll())
                 // Spring Security에서 인증된 뒤, 컨트롤러가 데이터를 읽기 전에 ERP를 조회한다.
