@@ -35,6 +35,8 @@ import org.springframework.boot.test.system.CapturedOutput;
 import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.context.annotation.Import;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Tag;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.security.crypto.password.PasswordEncoder;
@@ -2671,10 +2673,20 @@ class ErpApplicationTests {
     }
 
 
+    // 테스트 시작 시점 이후 같은 지표의 증가량을 비교한다.
+    private double countChannelAttempts(MeterRegistry metrics, String operation, String outcome) {
+        var counter = metrics.find("soloerp.erp.integration.attempts")
+                .tags("source", "POS", "operation", operation, "outcome", outcome).counter();
+        return counter == null ? 0 : counter.count();
+    }
+
     // 예약·판매·반품 실제 요청의 상태와 추적 ID를 운영자에게만 제공한다.
     @Test
     void recordsAndFiltersChannelAttemptsWithoutStoringSecrets(
-            @Autowired com.soloerp.erp.integrationops.repository.IntegrationLog log) throws Exception {
+            @Autowired com.soloerp.erp.integrationops.repository.IntegrationLog log, @Autowired MeterRegistry metrics)
+            throws Exception {
+        double reviewBefore = countChannelAttempts(metrics, "RESERVATION_CREATE", "REQUIRES_REVIEW");
+        double successBefore = countChannelAttempts(metrics, "RESERVATION_CREATE", "SUCCEEDED");
         jdbc.sql("INSERT INTO location (code,name,type) VALUES ('ATTEMPT-STORE','연동 시험 매장','STORE')").update();
         jdbc.sql("INSERT INTO category (code,name) VALUES ('ATTEMPT-CAT','연동 시험 분류')").update();
         jdbc.sql("INSERT INTO product (name,category_id) SELECT '연동 시험 상품',id FROM category WHERE code='ATTEMPT-CAT'").update();
@@ -2722,6 +2734,12 @@ class ErpApplicationTests {
                             "requestedAt", body(sale).path("confirmedAt").asString(), "items",
                             List.of(Map.of("externalItemId", "ATTEMPT-LINE", "quantity", 1))));
             assertThat(returned.statusCode()).isEqualTo(201);
+
+            assertThat(countChannelAttempts(metrics, "RESERVATION_CREATE", "REQUIRES_REVIEW")).isEqualTo(reviewBefore + 1);
+            assertThat(countChannelAttempts(metrics, "RESERVATION_CREATE", "SUCCEEDED")).isEqualTo(successBefore + 1);
+            assertThat(metrics.find("soloerp.erp.integration.attempts").meters()).isNotEmpty().allSatisfy(meter ->
+                    assertThat(meter.getId().getTags()).extracting(Tag::getKey)
+                            .containsExactlyInAnyOrder("source", "operation", "outcome"));
 
             var attempts = operator.send("GET", history + "?transactionId=" + transaction, null, null);
             assertThat(attempts.statusCode()).isEqualTo(200);

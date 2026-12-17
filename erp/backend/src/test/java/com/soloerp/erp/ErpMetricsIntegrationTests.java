@@ -10,10 +10,15 @@ import java.nio.charset.StandardCharsets;
 import java.util.Base64;
 import java.util.UUID;
 
+import com.soloerp.erp.integrationops.service.ChannelAttempts;
+import com.soloerp.erp.web.ApiProblem;
 import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.server.LocalManagementPort;
 import org.springframework.boot.test.web.server.LocalServerPort;
+import org.springframework.http.HttpStatus;
+import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
@@ -39,6 +44,9 @@ class ErpMetricsIntegrationTests {
     @LocalManagementPort
     int managementPort;
 
+    @Autowired
+    ChannelAttempts attempts;
+
     @DynamicPropertySource
     static void properties(DynamicPropertyRegistry registry) {
         registry.add("spring.datasource.url", database::getJdbcUrl);
@@ -52,6 +60,12 @@ class ErpMetricsIntegrationTests {
     @Test
     void exposesPrometheusOnlyOnTheManagementPortWithReaderCredentials() throws Exception {
         assertThat(managementPort).isNotEqualTo(appPort);
+        var channel = Jwt.withTokenValue("metrics-fixture-token").header("alg", "RS256").subject("metrics-fixture-client")
+                .claim("source_system", "SHOP").build();
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> attempts.track(channel, ChannelAttempts.Operation.RETURN_CREATE,
+                "metrics-fixture-transaction", "metrics-fixture-trace", () -> {
+                    throw new ApiProblem(HttpStatus.SERVICE_UNAVAILABLE, "UNAVAILABLE", "임시 오류");
+                })).isInstanceOf(ApiProblem.class);
         try (var client = HttpClient.newHttpClient()) {
             assertThat(request(client, appPort, "/livez", "GET", null).statusCode()).isEqualTo(200);
             assertThat(request(client, appPort, "/readyz", "GET", null).statusCode()).isEqualTo(200);
@@ -64,6 +78,9 @@ class ErpMetricsIntegrationTests {
             assertThat(scrape.statusCode()).as("관리 포트 응답 헤더 %s", scrape.headers().map().keySet()).isEqualTo(200);
             assertThat(scrape.body()).contains("jvm_memory_used_bytes", "hikaricp_connections", "http_server_requests_seconds_bucket")
                     .contains("application=\"erp\"").doesNotContain(PASSWORD);
+            assertThat(scrape.body()).contains("soloerp_erp_integration_attempts_total", "source=\"SHOP\"",
+                    "operation=\"RETURN_CREATE\"", "outcome=\"RETRY_PENDING\"")
+                    .doesNotContain("metrics-fixture-token", "metrics-fixture-client", "metrics-fixture-transaction", "metrics-fixture-trace");
             assertThat(scrape.headers().firstValue("Set-Cookie")).isEmpty();
             assertThat(request(client, managementPort, PATH, "POST", authorization).statusCode()).isEqualTo(403);
             assertThat(request(client, managementPort, "/actuator/env", "GET", authorization).statusCode()).isNotEqualTo(200);
