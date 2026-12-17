@@ -20,6 +20,19 @@ docker compose ps
 
 기본 Compose에서는 MySQL 포트를 호스트에 게시하지 않습니다. 앱이 기동할 때 Flyway가 해당 시스템의 스키마를 적용합니다. 서비스와 데이터 볼륨은 `docker compose stop`으로 중지 후 보존할 수 있습니다.
 
+## 운영 지표 실행
+
+모니터링을 사용할 때 `.env`에 ERP·POS·Shop 지표 조회 비밀번호와 Grafana 운영자 비밀번호를 각각 다른 값으로 설정합니다. 설정 이름은 `.env.example`에서 확인할 수 있습니다.
+
+```powershell
+docker compose -f docker-compose.yml -f docker-compose.monitoring.yml --profile monitoring config --quiet
+docker compose -f docker-compose.yml -f docker-compose.monitoring.yml --profile monitoring up -d --build --wait
+```
+
+Prometheus의 수집 상태는 [로컬 대상 목록](http://127.0.0.1:9090/targets)에서 확인합니다. [Grafana](http://127.0.0.1:3003)에 기본 사용자 `soloerp-operator`와 설정한 운영자 비밀번호로 접속한 뒤 `SOLOERP 운영 지표` 대시보드를 엽니다. 운영 폴더는 Grafana Admin 역할만 열 수 있습니다. 기존 Grafana 볼륨을 재사용할 때는 현재 운영자 계정과 일치하도록 비밀번호를 설정합니다.
+
+세 백엔드는 전용 내부 관리망에서 지표를 제공합니다. 운영 프로필을 사용하면 업무 포트에서 `/livez`와 `/readyz`로 상태를 확인할 수 있습니다. 관리망 대역과 다른 로컬 Docker 네트워크가 겹치면 `SOLOERP_MONITORING_SUBNET`과 `ERP_METRICS_ADDRESS`, `POS_METRICS_ADDRESS`, `SHOP_METRICS_ADDRESS`를 같은 새 대역으로 맞춥니다.
+
 ## IDE와 MySQL Workbench로 실행
 
 DB를 시작할 때만 개발용 포트 오버라이드를 추가합니다. Windows의 기존 MySQL 3306은 그대로 사용합니다.
