@@ -3,7 +3,10 @@ package com.soloerp.pos.sales.repository;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
+import java.util.Arrays;
+import java.util.EnumMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 import com.soloerp.pos.integration.ErpSaleClient.Confirm;
@@ -13,6 +16,8 @@ import tools.jackson.databind.ObjectMapper;
 
 @Repository
 public class PosSaleOutbox {
+    private static final List<String> OPEN_STATES = Arrays.stream(OpenState.values()).map(Enum::name).toList();
+
     private final JdbcClient jdbc;
     private final ObjectMapper json;
 
@@ -36,6 +41,20 @@ public class PosSaleOutbox {
                 ORDER BY COALESCE(next_attempt_at, created_at), id LIMIT 20
                 """).query(String.class).list();
     }
+
+    // 판매 전송의 미완료 상태만 한 쿼리에서 집계하고 완료 건과 다른 업무 이벤트는 제외한다.
+    public Map<OpenState, Long> openCounts() {
+        var counts = new EnumMap<OpenState, Long>(OpenState.class);
+        jdbc.sql("""
+                SELECT status, COUNT(*) AS total FROM integration_outbox
+                WHERE event_type = 'SALE_CONFIRM' AND status IN (:states)
+                GROUP BY status
+                """).param("states", OPEN_STATES)
+                .query((row, index) -> new OpenCount(OpenState.valueOf(row.getString("status")), row.getLong("total")))
+                .list().forEach(row -> counts.put(row.state(), row.total()));
+        return counts;
+    }
+
 
     // 작업자 종료로 임대가 끝난 경우에도 같은 이벤트를 조회부터 재개한다.
     public Optional<Work> claim(String key) {
@@ -96,6 +115,13 @@ public class PosSaleOutbox {
     }
 
     public record Work(String key, Payload payload, int attempts, LocalDateTime lease, boolean recover) {
+    }
+
+    public enum OpenState {
+        PENDING, PROCESSING, RETRY_PENDING, REQUIRES_REVIEW
+    }
+
+    private record OpenCount(OpenState state, long total) {
     }
 
     private record Entry(Payload payload, String status, int attempts, boolean available) {

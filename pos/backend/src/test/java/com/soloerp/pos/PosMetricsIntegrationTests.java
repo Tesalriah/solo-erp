@@ -1,6 +1,7 @@
 package com.soloerp.pos;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.doThrow;
 
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -10,11 +11,17 @@ import java.nio.charset.StandardCharsets;
 import java.util.Base64;
 import java.util.UUID;
 
+import com.soloerp.pos.monitoring.PosOutboxMetrics;
+import com.soloerp.pos.sales.repository.PosSaleOutbox;
 import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.server.LocalManagementPort;
 import org.springframework.boot.test.web.server.LocalServerPort;
+import org.springframework.dao.DataAccessResourceFailureException;
+import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.test.context.ActiveProfiles;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.testcontainers.junit.jupiter.Container;
@@ -24,7 +31,8 @@ import org.testcontainers.mysql.MySQLContainer;
 @Testcontainers
 @ActiveProfiles("pos-metrics")
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
-        "management.server.port=0", "management.prometheus.metrics.export.enabled=true"})
+        "management.server.port=0", "management.prometheus.metrics.export.enabled=true",
+        "pos.sales.retry-enabled=false", "pos.metrics.outbox-sample-delay-ms=600000"})
 class PosMetricsIntegrationTests {
     private static final String READER = "metrics-fixture";
     private static final String PASSWORD = UUID.randomUUID().toString();
@@ -38,6 +46,15 @@ class PosMetricsIntegrationTests {
 
     @LocalManagementPort
     int managementPort;
+
+    @Autowired
+    JdbcClient jdbc;
+
+    @Autowired
+    PosOutboxMetrics outboxMetrics;
+
+    @MockitoSpyBean
+    PosSaleOutbox outbox;
 
     @DynamicPropertySource
     static void properties(DynamicPropertyRegistry registry) {
@@ -71,6 +88,50 @@ class PosMetricsIntegrationTests {
             assertThat(request(client, appPort, "/api/v1/auth/session", "GET", authorization).statusCode()).isEqualTo(401);
         }
     }
+
+    // 완료 건과 다른 이벤트를 제외하고, DB 오류는 비어 있는 대기열과 구분한다.
+    @Test
+    void exportsOpenSalesOutboxCountsAndAnUnknownStateOnSamplingFailure() throws Exception {
+        jdbc.sql("""
+                INSERT INTO integration_outbox (event_id, external_transaction_id, event_type, payload, status, created_at)
+                VALUES
+                    ('metrics-pending','private-transaction','SALE_CONFIRM',JSON_OBJECT('paymentId','private-payment'),'PENDING',UTC_TIMESTAMP(6)),
+                    ('metrics-processing','private-transaction','SALE_CONFIRM',JSON_OBJECT(),'PROCESSING',UTC_TIMESTAMP(6)),
+                    ('metrics-retry','private-transaction','SALE_CONFIRM',JSON_OBJECT(),'RETRY_PENDING',UTC_TIMESTAMP(6)),
+                    ('metrics-review','private-transaction','SALE_CONFIRM',JSON_OBJECT(),'REQUIRES_REVIEW',UTC_TIMESTAMP(6)),
+                    ('metrics-completed','private-transaction','SALE_CONFIRM',JSON_OBJECT(),'SUCCEEDED',UTC_TIMESTAMP(6)),
+                    ('metrics-other','private-transaction','REFUND_CONFIRM',JSON_OBJECT(),'PENDING',UTC_TIMESTAMP(6))
+                """).update();
+        try (var client = HttpClient.newHttpClient()) {
+            outboxMetrics.refresh();
+            var counted = request(client, managementPort, PATH, "GET", basic(PASSWORD));
+            assertThat(counted.statusCode()).isEqualTo(200);
+            for (var state : PosSaleOutbox.OpenState.values()) {
+                assertThat(outboxGauge(counted.body(), state.name())).isEqualTo(1);
+            }
+            assertThat(counted.body()).doesNotContain("metrics-pending", "private-transaction", "private-payment",
+                    "status=\"SUCCEEDED\"");
+
+            jdbc.sql("UPDATE integration_outbox SET status='SUCCEEDED' WHERE event_id='metrics-pending'").update();
+            outboxMetrics.refresh();
+            assertThat(outboxGauge(request(client, managementPort, PATH, "GET", basic(PASSWORD)).body(), "PENDING"))
+                    .isZero();
+
+            doThrow(new DataAccessResourceFailureException("시험 DB 조회 실패")).when(outbox).openCounts();
+            outboxMetrics.refresh();
+            var unavailable = request(client, managementPort, PATH, "GET", basic(PASSWORD));
+            assertThat(unavailable.statusCode()).isEqualTo(200);
+            assertThat(outboxGauge(unavailable.body(), "PENDING")).isNaN();
+        }
+    }
+
+    private static double outboxGauge(String scrape, String status) {
+        String sample = scrape.lines().filter(line -> line.startsWith("soloerp_pos_outbox_events{")
+                        && line.contains("status=\"" + status + "\""))
+                .findFirst().orElseThrow();
+        return Double.parseDouble(sample.substring(sample.lastIndexOf(' ') + 1));
+    }
+
 
     private static String basic(String password) {
         return "Basic " + Base64.getEncoder().encodeToString((READER + ":" + password).getBytes(StandardCharsets.UTF_8));
