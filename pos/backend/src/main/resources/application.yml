@@ -39,3 +39,7 @@ management:
   endpoint:
     health:
       show-details: never
+  prometheus:
+    metrics:
+      export:
+        enabled: false
