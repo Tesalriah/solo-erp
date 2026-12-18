@@ -2,6 +2,8 @@ package com.soloerp.pos;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.timeout;
+import static org.mockito.Mockito.verify;
 
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -32,7 +34,7 @@ import org.testcontainers.mysql.MySQLContainer;
 @ActiveProfiles("pos-metrics")
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
         "management.server.port=0", "management.prometheus.metrics.export.enabled=true",
-        "pos.sales.retry-enabled=false", "pos.metrics.outbox-sample-delay-ms=600000"})
+        "pos.sales.retry-enabled=false", "pos.metrics.outbox-sample-delay-ms=250"})
 class PosMetricsIntegrationTests {
     private static final String READER = "metrics-fixture";
     private static final String PASSWORD = UUID.randomUUID().toString();
@@ -92,6 +94,7 @@ class PosMetricsIntegrationTests {
     // 완료 건과 다른 이벤트를 제외하고, DB 오류는 비어 있는 대기열과 구분한다.
     @Test
     void exportsOpenSalesOutboxCountsAndAnUnknownStateOnSamplingFailure() throws Exception {
+        verify(outbox, timeout(3000).atLeastOnce()).openCounts();
         jdbc.sql("""
                 INSERT INTO integration_outbox (event_id, external_transaction_id, event_type, payload, status, created_at)
                 VALUES
