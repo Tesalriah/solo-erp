@@ -1,0 +1,7 @@
+services:
+  erp-backend:
+    ports: !reset []
+  pos-backend:
+    ports: !reset []
+  shop-backend:
+    ports: !reset []
