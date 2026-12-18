@@ -14,8 +14,8 @@ import org.springframework.web.bind.annotation.RestControllerAdvice;
 public class ShopApiErrors {
     // 요청에 포함된 비밀번호와 파서의 내부 오류 메시지는 응답에 반환하지 않는다.
     @ExceptionHandler({MethodArgumentNotValidException.class, HttpMessageNotReadableException.class})
-    ResponseEntity<Map<String, String>> invalidMemberInput() {
-        return domain(ShopApiProblem.INVALID_MEMBER_INPUT.exception());
+    ResponseEntity<Map<String, String>> invalidInput() {
+        return domain(ShopApiProblem.INVALID_BODY.exception());
     }
 
     // ERP 오류 본문과 서비스 자격증명은 방문자에게 전달하지 않는다.
