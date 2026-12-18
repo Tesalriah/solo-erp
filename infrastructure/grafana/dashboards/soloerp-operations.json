@@ -284,6 +284,139 @@
         },
         "overrides": []
       }
+    },
+    {
+      "id": 9,
+      "title": "ERP 채널 연동 처리율",
+      "description": "최근 5분 기준으로 ERP가 처리한 연동 시도를 채널·작업·결과별 초당 건수로 표시합니다.",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "soloerp-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 40
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "soloerp-prometheus"
+          },
+          "refId": "A",
+          "expr": "sum by (source, operation, outcome) (rate(soloerp_erp_integration_attempts_total{job=\"erp\"}[5m]))",
+          "legendFormat": "{{source}} · {{operation}} · {{outcome}}",
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "min": 0
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 10,
+      "title": "POS 판매 전송 대기열",
+      "description": "미완료 판매 전송의 상태별 건수를 표시합니다. DB 조회가 실패한 구간은 그래프에서 비워 둡니다.",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "soloerp-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 40
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "soloerp-prometheus"
+          },
+          "refId": "A",
+          "expr": "max by (status) (soloerp_pos_outbox_events{job=\"pos\"} == soloerp_pos_outbox_events{job=\"pos\"})",
+          "legendFormat": "{{status}}",
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "min": 0,
+          "custom": {
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 11,
+      "title": "POS 대기열 조회 상태",
+      "description": "네 가지 상태별 건수가 유효할 때 정상으로 표시합니다. DB 샘플이 없거나 수집이 중단되면 조회 불가로 표시합니다.",
+      "type": "stat",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "soloerp-prometheus"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 24,
+        "x": 0,
+        "y": 48
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "soloerp-prometheus"
+          },
+          "refId": "A",
+          "expr": "(count(max by (status) (soloerp_pos_outbox_events{job=\"pos\"} == soloerp_pos_outbox_events{job=\"pos\"})) or vector(0)) == bool 4",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "values": false
+        },
+        "textMode": "value"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "조회 불가",
+                  "color": "red"
+                },
+                "1": {
+                  "text": "정상",
+                  "color": "green"
+                }
+              }
+            }
+          ]
+        },
+        "overrides": []
+      }
     }
   ]
 }
