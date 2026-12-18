@@ -76,3 +76,5 @@ docker compose @compose up -d --build --wait erp-backend pos-backend shop-backen
 
 - [Spring Boot 4 가상 스레드 설정](https://docs.spring.io/spring-boot/4.0/reference/features/spring-application.html#features.spring-application.virtual-threads)
 - [k6 일정 도착률 실행기](https://grafana.com/docs/k6/latest/using-k6/scenarios/executors/constant-arrival-rate/)
+
+2026-12-18 검수 결과와 POS 기본값 결정은 [ADR](ADR-pos-virtual-threads.md)에 기록했습니다.
