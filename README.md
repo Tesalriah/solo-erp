@@ -20,6 +20,12 @@ docker compose ps
 
 기본 Compose에서는 MySQL 포트를 호스트에 게시하지 않습니다. 앱이 기동할 때 Flyway가 해당 시스템의 스키마를 적용합니다. 서비스와 데이터 볼륨은 `docker compose stop`으로 중지 후 보존할 수 있습니다.
 
+## Shop 고객 로그인 API
+
+Shop 고객 인증을 사용하려면 Docker의 로컬 `.env` 또는 Shop 백엔드의 IDE 실행 환경에 `SHOP_MEMBER_JWT_KEY`를 지정합니다. 암호학적으로 안전하게 생성한 32바이트 이상을 Base64로 인코딩한 전용 키입니다. 같은 환경에서는 재시작 후에도 동일한 키를 사용합니다.
+
+회원 등록 `POST /api/v1/members` 또는 로그인 `POST /api/v1/auth/sessions`로 받은 `accessToken`을 `Authorization: Bearer <token>` 헤더에 넣어 `GET /api/v1/auth/session`으로 본인 정보를 조회합니다. `DELETE /api/v1/auth/session`은 현재 토큰을 폐기합니다. 토큰은 15분 동안 유효합니다.
+
 ## 운영 지표 실행
 
 모니터링을 사용할 때 `.env`에 ERP·POS·Shop 지표 조회 비밀번호와 Grafana 운영자 비밀번호를 각각 다른 값으로 설정합니다. 설정 이름은 `.env.example`에서 확인할 수 있습니다.
