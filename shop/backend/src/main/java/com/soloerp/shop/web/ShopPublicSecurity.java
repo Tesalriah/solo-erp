@@ -34,6 +34,8 @@ class ShopPublicSecurity {
                         .requestMatchers(HttpMethod.GET, "/api/v1/cart").authenticated()
                         .requestMatchers(HttpMethod.PUT, "/api/v1/cart/items/{skuId}").authenticated()
                         .requestMatchers(HttpMethod.DELETE, "/api/v1/cart/items/{skuId}").authenticated()
+                        .requestMatchers(HttpMethod.POST, "/api/v1/orders").authenticated()
+                        .requestMatchers(HttpMethod.GET, "/api/v1/orders", "/api/v1/orders/{id}").authenticated()
                         .anyRequest().denyAll())
                 .build();
     }
