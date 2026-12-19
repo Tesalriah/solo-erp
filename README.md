@@ -28,6 +28,8 @@ Shop 고객 인증을 사용하려면 Docker의 로컬 `.env` 또는 Shop 백엔
 
 장바구니 가용재고는 `SHOP_WAREHOUSE_CODE`에 설정한 ERP 물류센터 코드로 조회합니다. 기본값은 `WH-01`입니다. ERP에서 Shop 서버 자격증명에 해당 장소와 `catalog:read`, `inventory:read`를 허용합니다. 장바구니 수량 변경은 실재고와 예약재고를 변경하지 않습니다.
 
+미결제 주문은 고객 JWT와 고유한 `Idempotency-Key`를 보낸 `POST /api/v1/orders`에서 생성합니다. 본문에 `clientOrderId`를 지정합니다. ERP의 Shop 서비스 계정에는 물류센터와 `reservations:read`, `reservations:write`가 추가로 필요합니다. 응답의 `reservationExpiresAt`이 ERP 미결제 예약 만료 시각입니다.
+
 ## 운영 지표 실행
 
 모니터링을 사용할 때 `.env`에 ERP·POS·Shop 지표 조회 비밀번호와 Grafana 운영자 비밀번호를 각각 다른 값으로 설정합니다. 설정 이름은 `.env.example`에서 확인할 수 있습니다.

@@ -11,6 +11,15 @@ public enum ShopApiProblem {
     CUSTOMER_AUTH_UNAVAILABLE(HttpStatus.SERVICE_UNAVAILABLE, "CUSTOMER_AUTH_UNAVAILABLE", "회원 인증을 잠시 후 다시 시도해 주세요."),
     INVALID_CART_INPUT(HttpStatus.BAD_REQUEST, "VALIDATION_FAILED", "장바구니 품목과 수량을 확인해 주세요."),
     CART_LIMIT_EXCEEDED(HttpStatus.CONFLICT, "QUANTITY_LIMIT_EXCEEDED", "장바구니에는 서로 다른 품목을 최대 100개까지 담을 수 있습니다."),
+    INVALID_ORDER_INPUT(HttpStatus.BAD_REQUEST, "VALIDATION_FAILED", "주문 식별자, 멱등 키 또는 장바구니 품목을 확인해 주세요."),
+    ORDER_NOT_FOUND(HttpStatus.NOT_FOUND, "NOT_FOUND", "주문을 찾을 수 없습니다."),
+    ORDER_CART_CHANGED(HttpStatus.CONFLICT, "STATE_CONFLICT", "장바구니가 변경됐습니다. 다시 확인해 주세요."),
+    ORDER_IDEMPOTENCY_CONFLICT(HttpStatus.CONFLICT, "IDEMPOTENCY_CONFLICT", "같은 주문 키에 다른 주문 식별자가 등록돼 있습니다."),
+    ORDER_IN_PROGRESS(HttpStatus.CONFLICT, "OPERATION_IN_PROGRESS", "같은 주문의 재고 예약 결과를 확인하고 있습니다."),
+    ORDER_STOCK_NOT_FOUND(HttpStatus.CONFLICT, "RESERVATION_REJECTED", "판매 가능한 상품 또는 물류센터 재고를 찾을 수 없습니다."),
+    ORDER_STOCK_SHORTAGE(HttpStatus.CONFLICT, "INSUFFICIENT_STOCK", "요청한 상품의 가용재고가 부족합니다."),
+    ORDER_STOCK_HELD(HttpStatus.CONFLICT, "RESERVATION_ON_HOLD", "재고 확인이 완료된 뒤 다시 시도해 주세요."),
+    ORDER_RESERVATION_EXPIRED(HttpStatus.CONFLICT, "RESERVATION_EXPIRED", "재고 예약이 만료됐습니다."),
     PRODUCT_NOT_FOUND(HttpStatus.NOT_FOUND, "NOT_FOUND", "판매 가능한 상품을 찾을 수 없습니다."),
     ERP_UNAVAILABLE(HttpStatus.SERVICE_UNAVAILABLE, "ERP_UNAVAILABLE", "상품 정보를 잠시 후 다시 확인해 주세요.");
 
@@ -30,6 +39,10 @@ public enum ShopApiProblem {
 
     public static final class Failure extends RuntimeException {
         final ShopApiProblem problem;
+
+        public ShopApiProblem problem() {
+            return problem;
+        }
 
         Failure(ShopApiProblem problem) {
             super(problem.message);
