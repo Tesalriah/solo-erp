@@ -26,6 +26,8 @@ Shop 고객 인증을 사용하려면 Docker의 로컬 `.env` 또는 Shop 백엔
 
 회원 등록 `POST /api/v1/members` 또는 로그인 `POST /api/v1/auth/sessions`로 받은 `accessToken`을 `Authorization: Bearer <token>` 헤더에 넣어 `GET /api/v1/auth/session`으로 본인 정보를 조회합니다. `DELETE /api/v1/auth/session`은 현재 토큰을 폐기합니다. 토큰은 15분 동안 유효합니다.
 
+장바구니 가용재고는 `SHOP_WAREHOUSE_CODE`에 설정한 ERP 물류센터 코드로 조회합니다. 기본값은 `WH-01`입니다. ERP에서 Shop 서버 자격증명에 해당 장소와 `catalog:read`, `inventory:read`를 허용합니다. 장바구니 수량 변경은 실재고와 예약재고를 변경하지 않습니다.
+
 ## 운영 지표 실행
 
 모니터링을 사용할 때 `.env`에 ERP·POS·Shop 지표 조회 비밀번호와 Grafana 운영자 비밀번호를 각각 다른 값으로 설정합니다. 설정 이름은 `.env.example`에서 확인할 수 있습니다.

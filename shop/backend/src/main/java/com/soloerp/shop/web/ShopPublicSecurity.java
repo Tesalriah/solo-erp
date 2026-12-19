@@ -31,6 +31,9 @@ class ShopPublicSecurity {
                         .requestMatchers(HttpMethod.POST, "/api/v1/members", "/api/v1/auth/sessions").permitAll()
                         .requestMatchers(HttpMethod.GET, "/api/v1/auth/session").authenticated()
                         .requestMatchers(HttpMethod.DELETE, "/api/v1/auth/session").authenticated()
+                        .requestMatchers(HttpMethod.GET, "/api/v1/cart").authenticated()
+                        .requestMatchers(HttpMethod.PUT, "/api/v1/cart/items/{skuId}").authenticated()
+                        .requestMatchers(HttpMethod.DELETE, "/api/v1/cart/items/{skuId}").authenticated()
                         .anyRequest().denyAll())
                 .build();
     }

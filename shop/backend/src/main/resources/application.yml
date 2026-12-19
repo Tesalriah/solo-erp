@@ -25,6 +25,7 @@ shop:
     url: ${ERP_API_URL:http://127.0.0.1:8080}
     client-id: ${ERP_SHOP_CLIENT_ID:}
     client-secret: ${ERP_SHOP_CLIENT_SECRET:}
+    warehouse-code: ${SHOP_WAREHOUSE_CODE:WH-01}
 
 management:
   endpoints:
