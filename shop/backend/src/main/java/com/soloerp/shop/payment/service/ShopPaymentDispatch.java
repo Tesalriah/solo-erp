@@ -1,0 +1,139 @@
+package com.soloerp.shop.payment.service;
+
+import java.math.BigDecimal;
+import java.time.Instant;
+import java.util.Objects;
+
+import com.soloerp.shop.integration.ShopErpSales;
+import com.soloerp.shop.order.repository.ShopOrderRepository;
+import com.soloerp.shop.payment.repository.ShopExpiredRefunds;
+import com.soloerp.shop.payment.repository.ShopPaymentOutbox;
+import com.soloerp.shop.payment.repository.ShopPaymentOutbox.Type;
+import com.soloerp.shop.payment.repository.ShopPaymentOutbox.Work;
+import com.soloerp.shop.payment.repository.ShopPaymentRepository;
+import org.springframework.dao.DataAccessResourceFailureException;
+import org.springframework.dao.RecoverableDataAccessException;
+import org.springframework.dao.TransientDataAccessException;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.support.TransactionTemplate;
+
+@Service
+public class ShopPaymentDispatch {
+    private static final int[] RETRY_SECONDS = {5, 30, 120};
+    private final ShopOrderRepository orders;
+    private final ShopPaymentOutbox outbox;
+    private final ShopPaymentRepository payments;
+    private final ShopExpiredRefunds refunds;
+    private final ShopErpSales erp;
+    private final TransactionTemplate transactions;
+
+    ShopPaymentDispatch(ShopOrderRepository orders, ShopPaymentOutbox outbox, ShopPaymentRepository payments,
+                        ShopExpiredRefunds refunds, ShopErpSales erp, TransactionTemplate transactions) {
+        this.orders = orders;
+        this.outbox = outbox;
+        this.payments = payments;
+        this.refunds = refunds;
+        this.erp = erp;
+        this.transactions = transactions;
+    }
+
+    // ERP 호출 동안 Shop 트랜잭션을 유지하지 않는다. 결과 반영 때 주문과 처리권을 다시 대조한다.
+    public void send(String key) {
+        var claimed = Objects.requireNonNull(transactions.execute(status -> outbox.claim(key)));
+        if (claimed.isEmpty()) {
+            return;
+        }
+        Work work = claimed.get();
+        try {
+            if (work.type() == Type.EXPIRED_REFUND) {
+                refund(work);
+            } else {
+                confirm(work);
+            }
+        } catch (RefundUnverified failure) {
+            retry(work, "REFUND_RESULT_UNVERIFIED", failure.retryable);
+        } catch (TransientDataAccessException | DataAccessResourceFailureException | RecoverableDataAccessException unavailable) {
+            retry(work, "SHOP_DB_UNAVAILABLE", true);
+        }
+    }
+
+    private void confirm(Work work) {
+        long order = work.payload().order();
+        try {
+            var result = erp.confirm(work.key(), work.payload().confirmation(), work.recover());
+            transactions.executeWithoutResult(status -> {
+                orders.lockPaymentState(order);
+                if (outbox.finish(work, "SUCCEEDED", null, null)) {
+                    orders.confirmPayment(order, result.shippedAt());
+                }
+            });
+        } catch (ShopErpSales.ExpiredReservation expired) {
+            enqueueRefund(work);
+        } catch (ShopErpSales.Failure failed) {
+            retry(work, failed.getMessage(), failed.retryable());
+        }
+    }
+
+    private void enqueueRefund(Work work) {
+        long order = work.payload().order();
+        String key = ShopPaymentOutbox.refundKey(work.payload().payment());
+        var added = transactions.execute(status -> {
+            orders.lockPaymentState(order);
+            if (!outbox.finish(work, "SUCCEEDED", null, "RESERVATION_EXPIRED")) {
+                return false;
+            }
+            orders.beginExpiryRefund(order);
+            outbox.add(key, Type.EXPIRED_REFUND, work.payload());
+            return true;
+        });
+        if (Boolean.TRUE.equals(added)) {
+            send(key);
+        }
+    }
+
+    private void refund(Work work) {
+        long order = work.payload().order();
+        transactions.executeWithoutResult(status -> {
+            String state = orders.lockPaymentState(order);
+            if (!outbox.finish(work, "SUCCEEDED", null, null)) {
+                return;
+            }
+            var payment = payments.get(order, work.payload().payment());
+            if (!"CANCEL_PENDING".equals(state) || !"SUCCEEDED".equals(payment.view().status())) {
+                throw new RefundUnverified(false);
+            }
+            var outcome = refunds.confirm(payment.id(), new BigDecimal(payment.view().amount()), work.recover());
+            switch (outcome) {
+                case SUCCEEDED -> orders.finishExpiryRefund(order);
+                case RETRY -> throw new RefundUnverified(true);
+                case MISMATCH -> throw new RefundUnverified(false);
+            }
+        });
+    }
+
+    private void retry(Work work, String code, boolean retryable) {
+        Instant next = retryable && work.attempts() < RETRY_SECONDS.length
+                ? Instant.now().plusSeconds(RETRY_SECONDS[work.attempts()]) : null;
+        String state = next == null ? "REQUIRES_REVIEW" : "RETRY_PENDING";
+        transactions.executeWithoutResult(status -> {
+            orders.lockPaymentState(work.payload().order());
+            if (outbox.finish(work, state, next, code)) {
+                orders.setPaymentIntegration(work.payload().order(), state);
+            }
+        });
+    }
+
+    public void sendDue() {
+        for (String key : outbox.due()) {
+            send(key);
+        }
+    }
+
+    private static final class RefundUnverified extends RuntimeException {
+        private final boolean retryable;
+
+        RefundUnverified(boolean retryable) {
+            this.retryable = retryable;
+        }
+    }
+}

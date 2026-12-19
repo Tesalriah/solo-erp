@@ -146,8 +146,7 @@ public class ShopOrders {
 
     public ShopOrder get(long member, String orderId) {
         try {
-            return orders.byId(member, Long.parseLong(orderId)).filter(Order::reserved).map(this::view)
-                    .orElseThrow(ShopApiProblem.ORDER_NOT_FOUND::exception);
+            return view(orders.requireVisible(member, Long.parseLong(orderId)));
         } catch (NumberFormatException invalid) {
             throw ShopApiProblem.ORDER_NOT_FOUND.exception();
         }

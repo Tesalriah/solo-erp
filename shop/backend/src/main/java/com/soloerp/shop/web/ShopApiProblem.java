@@ -20,6 +20,11 @@ public enum ShopApiProblem {
     ORDER_STOCK_SHORTAGE(HttpStatus.CONFLICT, "INSUFFICIENT_STOCK", "요청한 상품의 가용재고가 부족합니다."),
     ORDER_STOCK_HELD(HttpStatus.CONFLICT, "RESERVATION_ON_HOLD", "재고 확인이 완료된 뒤 다시 시도해 주세요."),
     ORDER_RESERVATION_EXPIRED(HttpStatus.CONFLICT, "RESERVATION_EXPIRED", "재고 예약이 만료됐습니다."),
+    INVALID_PAYMENT_INPUT(HttpStatus.BAD_REQUEST, "VALIDATION_FAILED", "결제 식별자와 조회 범위를 확인해 주세요."),
+    PAYMENT_NOT_FOUND(HttpStatus.NOT_FOUND, "NOT_FOUND", "결제를 찾을 수 없습니다."),
+    PAYMENT_IDEMPOTENCY_CONFLICT(HttpStatus.CONFLICT, "IDEMPOTENCY_CONFLICT", "같은 결제 키에 다른 결제 요청이 등록돼 있습니다."),
+    PAYMENT_STATE_CONFLICT(HttpStatus.CONFLICT, "STATE_CONFLICT", "현재 주문 상태에서는 새 결제를 처리할 수 없습니다."),
+    ERP_CREDENTIALS_REJECTED(HttpStatus.SERVICE_UNAVAILABLE, "ERP_UNAVAILABLE", "ERP 연동을 잠시 후 다시 확인해 주세요."),
     PRODUCT_NOT_FOUND(HttpStatus.NOT_FOUND, "NOT_FOUND", "판매 가능한 상품을 찾을 수 없습니다."),
     ERP_UNAVAILABLE(HttpStatus.SERVICE_UNAVAILABLE, "ERP_UNAVAILABLE", "상품 정보를 잠시 후 다시 확인해 주세요.");
 
