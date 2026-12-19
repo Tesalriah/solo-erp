@@ -28,14 +28,9 @@ public class ShopErpSales {
     public Result confirm(String key, Confirmation request, boolean recover) {
         try {
             if (recover) {
-                var page = erp.request("sales:read", http -> http.get().uri(uri -> uri.path(PATH)
-                        .queryParam("sourceSystem", "SHOP").queryParam("externalTransactionId", "{id}")
-                        .queryParam("size", 2).build(request.externalTransactionId())), SalePage.class);
-                if (page.items() == null || page.items().size() > 1 || page.hasNext()) {
-                    throw new Failure("ERP_SALE_MISMATCH", false);
-                }
-                if (!page.items().isEmpty()) {
-                    return verify(page.items().getFirst(), request);
+                var result = find(request.externalTransactionId());
+                if (result != null) {
+                    return verify(result, request);
                 }
             }
             try {
@@ -59,6 +54,37 @@ public class ShopErpSales {
             boolean denied = failure.problem() == ShopApiProblem.ERP_CREDENTIALS_REJECTED;
             throw new Failure(denied ? "ERP_CREDENTIALS_REJECTED" : "ERP_UNAVAILABLE", !denied);
         }
+    }
+
+    // 예약이 출고에 소비된 경우에만 같은 채널 거래의 출고 시각을 주문에 반영한다.
+    public Instant shippedAt(String transaction, String reservation, String location) {
+        try {
+            var result = find(transaction);
+            if (result == null || !"SHOP".equals(result.sourceSystem()) || !transaction.equals(result.externalTransactionId())
+                    || !reservation.equals(result.reservationId()) || !location.equalsIgnoreCase(result.locationId())
+                    || !"SHIPPED".equals(result.status()) || result.shippedAt() == null) {
+                throw new Failure("ERP_SHIPMENT_UNVERIFIED", true);
+            }
+            return result.shippedAt();
+        } catch (RestClientResponseException error) {
+            int status = error.getStatusCode().value();
+            throw new Failure("ERP_HTTP_" + status, status >= 500 || status == 408 || status == 429);
+        } catch (RestClientException unavailable) {
+            throw new Failure("ERP_UNAVAILABLE", true);
+        } catch (ShopApiProblem.Failure error) {
+            boolean denied = error.problem() == ShopApiProblem.ERP_CREDENTIALS_REJECTED;
+            throw new Failure(denied ? "ERP_CREDENTIALS_REJECTED" : "ERP_UNAVAILABLE", !denied);
+        }
+    }
+
+    private Result find(String transaction) {
+        var page = erp.request("sales:read", http -> http.get().uri(uri -> uri.path(PATH)
+                .queryParam("sourceSystem", "SHOP").queryParam("externalTransactionId", "{id}")
+                .queryParam("size", 2).build(transaction)), SalePage.class);
+        if (page.items() == null || page.items().size() > 1 || page.hasNext()) {
+            throw new Failure("ERP_SALE_MISMATCH", false);
+        }
+        return page.items().isEmpty() ? null : page.items().getFirst();
     }
 
     private String code(RestClientResponseException error) {

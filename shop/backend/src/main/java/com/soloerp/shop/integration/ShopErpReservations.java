@@ -52,6 +52,58 @@ public class ShopErpReservations {
         return find(request).orElseThrow(ShopApiProblem.ERP_UNAVAILABLE::exception);
     }
 
+    // 예약 해제는 고정 키로 재전송한다. 충돌 시에는 원 예약이 출고에 사용됐는지 확인한다.
+    public boolean release(String key, String id, String transaction, String location) {
+        try {
+            try {
+                erp.delete("reservations:write", http -> http.delete().uri(PATH + "/{id}", id)
+                        .header("Idempotency-Key", key));
+                return true;
+            } catch (RestClientResponseException conflict) {
+                if (conflict.getStatusCode().value() != 409 || !"STATE_CONFLICT".equals(errorCode(conflict))) {
+                    throw conflict;
+                }
+                var result = erp.request("reservations:read", http -> http.get().uri(PATH + "/{id}", id), Reservation.class);
+                if (!id.equals(result.reservationId()) || !transaction.equals(result.externalTransactionId())
+                        || !location.equalsIgnoreCase(result.locationId()) || !"CONSUMED".equals(result.status())) {
+                    throw new ReleaseFailure("ERP_RESERVATION_STATE_CONFLICT", false);
+                }
+                return false;
+            }
+        } catch (RestClientResponseException error) {
+            int status = error.getStatusCode().value();
+            throw new ReleaseFailure("ERP_HTTP_" + status, status >= 500 || status == 408 || status == 429
+                    || (status == 409 && "OPERATION_IN_PROGRESS".equals(errorCode(error))));
+        } catch (RestClientException unavailable) {
+            throw new ReleaseFailure("ERP_UNAVAILABLE", true);
+        } catch (Failure failure) {
+            boolean denied = failure.problem() == ShopApiProblem.ERP_CREDENTIALS_REJECTED;
+            throw new ReleaseFailure(denied ? "ERP_CREDENTIALS_REJECTED" : "ERP_UNAVAILABLE", !denied);
+        }
+    }
+
+    private String errorCode(RestClientResponseException response) {
+        try {
+            var body = json.readTree(response.getResponseBodyAsString());
+            return body == null ? "" : body.path("code").asString("");
+        } catch (JacksonException invalid) {
+            return "";
+        }
+    }
+
+    public static final class ReleaseFailure extends RuntimeException {
+        private final boolean retryable;
+
+        ReleaseFailure(String code, boolean retryable) {
+            super(code);
+            this.retryable = retryable;
+        }
+
+        public boolean retryable() {
+            return retryable;
+        }
+    }
+
     private Optional<Reservation> find(Request request) {
         try {
             var page = erp.request("reservations:read", http -> http.get().uri(uri -> uri.path(PATH)
@@ -68,22 +120,17 @@ public class ShopErpReservations {
     }
 
     private ShopApiProblem knownRejection(RestClientResponseException upstream) {
-        try {
-            var body = json.readTree(upstream.getResponseBodyAsString());
-            String code = body == null ? "" : body.path("code").asString();
-            return switch (upstream.getStatusCode().value()) {
-                case 404 -> "NOT_FOUND".equals(code) ? ShopApiProblem.ORDER_STOCK_NOT_FOUND : null;
-                case 409 -> switch (code) {
-                    case "INSUFFICIENT_STOCK" -> ShopApiProblem.ORDER_STOCK_SHORTAGE;
-                    case "RESERVATION_ON_HOLD" -> ShopApiProblem.ORDER_STOCK_HELD;
-                    case "OPERATION_IN_PROGRESS" -> ShopApiProblem.ORDER_IN_PROGRESS;
-                    default -> null;
-                };
+        String code = errorCode(upstream);
+        return switch (upstream.getStatusCode().value()) {
+            case 404 -> "NOT_FOUND".equals(code) ? ShopApiProblem.ORDER_STOCK_NOT_FOUND : null;
+            case 409 -> switch (code) {
+                case "INSUFFICIENT_STOCK" -> ShopApiProblem.ORDER_STOCK_SHORTAGE;
+                case "RESERVATION_ON_HOLD" -> ShopApiProblem.ORDER_STOCK_HELD;
+                case "OPERATION_IN_PROGRESS" -> ShopApiProblem.ORDER_IN_PROGRESS;
                 default -> null;
             };
-        } catch (JacksonException invalid) {
-            return null;
-        }
+            default -> null;
+        };
     }
 
     private static Reservation verify(Request request, Reservation result) {

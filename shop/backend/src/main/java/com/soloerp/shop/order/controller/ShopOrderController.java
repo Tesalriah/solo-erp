@@ -4,6 +4,8 @@ import java.util.Set;
 
 import com.soloerp.shop.order.dto.OrderCreate;
 import com.soloerp.shop.order.dto.ShopOrder;
+import com.soloerp.shop.order.dto.UserCancel;
+import com.soloerp.shop.order.service.ShopCancellations;
 import com.soloerp.shop.order.service.ShopOrders;
 import com.soloerp.shop.web.ShopApiProblem;
 import org.springframework.http.HttpStatus;
@@ -26,8 +28,11 @@ class ShopOrderController {
     private static final Set<String> STATES = Set.of("PENDING_PAYMENT", "CONFIRMED", "SHIPPED", "CANCEL_PENDING", "CANCELLED");
     private final ShopOrders orders;
 
-    ShopOrderController(ShopOrders orders) {
+    private final ShopCancellations cancellations;
+
+    ShopOrderController(ShopOrders orders, ShopCancellations cancellations) {
         this.orders = orders;
+        this.cancellations = cancellations;
     }
 
     // 인증된 고객의 장바구니로부터 주문과 중앙 물류센터 예약을 생성한다.
@@ -56,6 +61,14 @@ class ShopOrderController {
     @GetMapping("/{id}")
     ShopOrder detail(@AuthenticationPrincipal Jwt customer, @PathVariable String id) {
         return orders.get(Long.parseLong(customer.getSubject()), id);
+    }
+
+    // 고객 주문의 취소를 접수하고 현재 처리 상태를 반환한다.
+    @PostMapping("/{id}/cancellations")
+    ShopOrder cancel(@AuthenticationPrincipal Jwt customer, @PathVariable String id,
+                     @RequestHeader(name = "Idempotency-Key", required = false) String key, @RequestBody JsonNode body) {
+        return cancellations.cancel(Long.parseLong(customer.getSubject()), id, OrderCreate.key(key),
+                UserCancel.from(body).reason());
     }
 
     private static int integer(String input, int min, int max) {

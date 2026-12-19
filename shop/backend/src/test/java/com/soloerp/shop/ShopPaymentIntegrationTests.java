@@ -44,6 +44,9 @@ class ShopPaymentIntegrationTests {
     private static final Map<String, String> ERP_MODE = new ConcurrentHashMap<>();
     private static final Map<String, String> ERP_SALES = new ConcurrentHashMap<>();
     private static final Map<String, AtomicInteger> ERP_WRITES = new ConcurrentHashMap<>();
+    private static final Map<String, String> RELEASE_MODE = new ConcurrentHashMap<>();
+    private static final Map<String, String> RELEASE_KEYS = new ConcurrentHashMap<>();
+    private static final Map<String, AtomicInteger> RELEASE_CALLS = new ConcurrentHashMap<>();
     private static final HttpServer ERP = startErp();
 
     @Container
@@ -219,6 +222,145 @@ class ShopPaymentIntegrationTests {
                 .param("id", payment).query(String.class).single());
     }
 
+    // 같은 미결제 주문의 동시 접수와 재전송은 예약 한 건만 해제하고 환불을 만들지 않는다.
+    @Test
+    void cancelsUnpaidOrderOnceAndChecksOwnershipAndReason() throws Exception {
+        var order = order("unpaid-cancel", 600);
+        var other = order("unpaid-other", 600);
+        call("POST", order.cancellationPath(), "{}", null, "same", 401);
+        call("POST", order.cancellationPath(), "{}", other.token(), "same", 404);
+        cancel(order, "{\"extra\":1}", "same", 400);
+        cancel(order, "{\"reason\":null}", "same", 400);
+        var request = request("POST", order.cancellationPath(), "{\"reason\":\"고객 요청\"}", order.token(), "same");
+        var first = http.sendAsync(request, HttpResponse.BodyHandlers.ofString());
+        var second = http.sendAsync(request, HttpResponse.BodyHandlers.ofString());
+        assertEquals(200, first.get().statusCode(), first.get().body());
+        assertEquals(200, second.get().statusCode(), second.get().body());
+        assertEquals("CANCELLED", state(order));
+        assertEquals("CANCELLED", cancel(order, "{\"reason\":\"고객 요청\"}", "new-key", 200).path("status").asString());
+        assertEquals("IDEMPOTENCY_CONFLICT", cancel(order, "{}", "same", 409).path("code").asString());
+        long member = jdbc.sql("SELECT member_id FROM orders WHERE id=:order")
+                .param("order", order.id()).query(Long.class).single();
+        jdbc.sql("UPDATE orders SET member_id=:member WHERE id=:other")
+                .param("member", member).param("other", other.id()).update();
+        assertEquals("IDEMPOTENCY_CONFLICT", call("POST", other.cancellationPath(), "{\"reason\":\"고객 요청\"}",
+                order.token(), "same", 409).path("code").asString());
+        assertEquals("STATE_CONFLICT", pay(order, "FIRST", "pay", 409).path("code").asString());
+        assertEquals(1, releases(order));
+        assertEquals(0, paymentCount(order.id()));
+        assertEquals(0, refundCount(order));
+    }
+
+    // 예약 해제 응답이 유실되면 취소를 대기로 유지하고 같은 ERP 키를 재사용한 뒤 전액 환불한다.
+    @Test
+    void paidCancellationRetriesLostReleaseAndRefundsOnce() throws Exception {
+        var order = order("paid-cancel", 600);
+        pay(order, "FIRST", "pay", 201);
+        RELEASE_MODE.put(order.reservation(), "LOST");
+        var pending = cancel(order, "{}", "cancel", 200);
+        assertEquals("CANCEL_PENDING", pending.path("status").asString());
+        assertEquals("RETRY_PENDING", pending.path("integrationStatus").asString());
+        assertEquals(0, refundCount(order));
+        var key = ShopPaymentOutbox.cancellationKey(order.id());
+        assertEquals(key, RELEASE_KEYS.get(order.reservation()));
+        assertDelay(key, 5);
+        resume(key);
+        assertEquals("CANCELLED", state(order));
+        assertEquals("CANCELLED", cancel(order, "{}", "cancel", 200).path("status").asString());
+        assertEquals(2, releases(order));
+        assertEquals(1, refundCount(order));
+        assertEquals("ORDER_CANCELLED", refundPurpose(order));
+    }
+
+    // 결제가 기록됐어도 ERP 확정 여부가 불명확하면 예약 해제를 실행하지 않는다.
+    @Test
+    void waitsForPaidConfirmationBeforeRelease() throws Exception {
+        var order = order("cancel-waits", 600);
+        ERP_MODE.put(order.transaction(), "LOST");
+        pay(order, "FIRST", "pay", 201);
+        assertEquals("CANCEL_PENDING", cancel(order, "{}", "cancel", 200).path("status").asString());
+        dispatch.sendDue();
+        assertEquals(0, releases(order));
+        assertEquals(0, refundCount(order));
+        resume(ShopPaymentOutbox.confirmationKey(order.id()));
+        dispatch.sendDue();
+        assertEquals("CANCELLED", state(order));
+        assertEquals(1, releases(order));
+        assertEquals(1, refundCount(order));
+        assertEquals(1, writes(order));
+    }
+
+    // 재시도 중 예약 만료가 확정되면 만료 보상이 원 결제의 유일한 환불을 맡는다.
+    @Test
+    void expiryCompensationTakesPrecedenceOverCustomerCancellation() throws Exception {
+        var order = order("cancel-expired", 600);
+        ERP_MODE.put(order.transaction(), "UNAVAILABLE");
+        pay(order, "FIRST", "pay", 201);
+        assertEquals("CANCEL_PENDING", cancel(order, "{}", "cancel", 200).path("status").asString());
+        ERP_MODE.put(order.transaction(), "EXPIRED");
+        resume(ShopPaymentOutbox.confirmationKey(order.id()));
+        dispatch.sendDue();
+        assertEquals("CANCELLED", state(order));
+        assertEquals(0, releases(order));
+        assertEquals(1, refundCount(order));
+        assertEquals("RESERVATION_EXPIRED", refundPurpose(order));
+    }
+
+    // 출고가 예약을 먼저 소비했다면 ERP 판매 시각을 동기화하고 환불을 거절한다.
+    @Test
+    void confirmedShipmentWinsAgainstCancellation() throws Exception {
+        var order = order("cancel-shipped", 600);
+        pay(order, "FIRST", "pay", 201);
+        RELEASE_MODE.put(order.reservation(), "SHIPPED");
+        String shipped = "2026-12-19T12:30:00Z";
+        ERP_SALES.compute(order.transaction(), (tx, existing) -> existing.replace("\"status\":\"CONFIRMED\"",
+                "\"status\":\"SHIPPED\",\"shippedAt\":\"" + shipped + "\""));
+        assertEquals("STATE_CONFLICT", cancel(order, "{}", "cancel", 409).path("code").asString());
+        assertEquals("STATE_CONFLICT", cancel(order, "{}", "cancel", 409).path("code").asString());
+        var stored = get(order, "/api/v1/orders/" + order.id(), 200);
+        assertEquals("SHIPPED", stored.path("status").asString());
+        assertEquals(shipped, stored.path("shippedAt").asString());
+        assertEquals(1, releases(order));
+        assertEquals(0, refundCount(order));
+    }
+
+    // 업무 충돌이 출고로 확인되지 않으면 예약과 결제의 상태를 임의로 바꾸지 않는다.
+    @Test
+    void sendsUnverifiedReleaseOrConfirmationForReview() throws Exception {
+        var order = order("release-review", 600);
+        pay(order, "FIRST", "pay", 201);
+        RELEASE_MODE.put(order.reservation(), "CONFLICT");
+        var review = cancel(order, "{}", "cancel", 200);
+        assertEquals("CANCEL_PENDING", review.path("status").asString());
+        assertEquals("REQUIRES_REVIEW", review.path("integrationStatus").asString());
+        assertEquals(0, refundCount(order));
+
+        var denied = order("capture-review", 600);
+        ERP_MODE.put(denied.transaction(), "DENIED");
+        pay(denied, "FIRST", "pay", 201);
+        assertEquals("REQUIRES_REVIEW", cancel(denied, "{}", "cancel", 200).path("integrationStatus").asString());
+        assertEquals(0, releases(denied));
+        assertEquals(0, refundCount(denied));
+    }
+
+    private JsonNode cancel(Fixture order, String body, String key, int status) throws Exception {
+        return call("POST", order.cancellationPath(), body, order.token(), key, status);
+    }
+
+    private int refundCount(Fixture order) {
+        return jdbc.sql("SELECT COUNT(*) FROM refund r JOIN payment p ON p.id=r.payment_id WHERE p.order_id=:order")
+                .param("order", order.id()).query(Integer.class).single();
+    }
+
+    private String refundPurpose(Fixture order) {
+        return jdbc.sql("SELECT r.purpose FROM refund r JOIN payment p ON p.id=r.payment_id WHERE p.order_id=:order")
+                .param("order", order.id()).query(String.class).single();
+    }
+
+    private static int releases(Fixture order) {
+        return RELEASE_CALLS.getOrDefault(order.reservation(), new AtomicInteger()).get();
+    }
+
     private Fixture order(String label, int expirySeconds) throws Exception {
         String email = label + "@payments.example.test";
         var registered = call("POST", "/api/v1/members", json.writeValueAsString(Map.of(
@@ -302,10 +444,49 @@ class ShopPaymentIntegrationTests {
                         """.formatted(scope, scope));
             });
             server.createContext("/api/v1/sales", ShopPaymentIntegrationTests::sales);
+            server.createContext("/api/v1/inventory-reservations/", ShopPaymentIntegrationTests::reservation);
             server.start();
             return server;
         } catch (IOException error) {
             throw new IllegalStateException(error);
+        }
+    }
+
+    // 예약 해제의 동일 키 재전송과 출고·일반 충돌을 ERP 계약과 같은 응답으로 재현한다.
+    private static void reservation(HttpExchange exchange) throws IOException {
+        String path = exchange.getRequestURI().getPath();
+        String id = path.substring(path.lastIndexOf('/') + 1);
+        String mode = RELEASE_MODE.getOrDefault(id, "NORMAL");
+        if ("GET".equals(exchange.getRequestMethod())) {
+            if (!"Bearer reservations:read".equals(exchange.getRequestHeaders().getFirst("Authorization"))) {
+                reply(exchange, 403, "{}");
+                return;
+            }
+            reply(exchange, 200, """
+                    {"reservationId":"%s","externalTransactionId":"PAYMENT-%s","locationId":"PAY-WH","status":"%s"}
+                    """.formatted(id, id.substring(4), "SHIPPED".equals(mode) ? "CONSUMED" : "CONFIRMED"));
+            return;
+        }
+        String key = exchange.getRequestHeaders().getFirst("Idempotency-Key");
+        if (!"DELETE".equals(exchange.getRequestMethod())
+                || !"Bearer reservations:write".equals(exchange.getRequestHeaders().getFirst("Authorization"))
+                || key == null) {
+            reply(exchange, 400, "{}");
+            return;
+        }
+        var previous = RELEASE_KEYS.putIfAbsent(id, key);
+        if (previous != null && !previous.equals(key)) {
+            reply(exchange, 409, "{\"code\":\"IDEMPOTENCY_CONFLICT\"}");
+            return;
+        }
+        int count = RELEASE_CALLS.computeIfAbsent(id, ignored -> new AtomicInteger()).incrementAndGet();
+        if ("CONFLICT".equals(mode) || "SHIPPED".equals(mode)) {
+            reply(exchange, 409, "{\"code\":\"STATE_CONFLICT\"}");
+        } else if ("LOST".equals(mode) && count == 1) {
+            reply(exchange, 503, "{}");
+        } else {
+            exchange.sendResponseHeaders(204, -1);
+            exchange.close();
         }
     }
 
@@ -364,6 +545,14 @@ class ShopPaymentIntegrationTests {
     }
 
     private record Fixture(long id, String transaction, String token) {
+        String cancellationPath() {
+            return "/api/v1/orders/" + id + "/cancellations";
+        }
+
+        String reservation() {
+            return "RSV-" + transaction.substring("PAYMENT-".length());
+        }
+
         String path() {
             return "/api/v1/orders/" + id + "/payments";
         }
