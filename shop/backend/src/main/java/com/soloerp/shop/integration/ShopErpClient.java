@@ -36,25 +36,40 @@ class ShopErpClient {
 
     // 401을 반환한 ERP 요청만 해당 scope의 토큰을 갱신해 한 번 더 전송한다.
     <T> T request(String scope, Function<RestClient, RestClient.RequestHeadersSpec<?>> request, Class<T> type) {
+        return withToken(scope, request, spec -> {
+            var body = spec.retrieve().body(type);
+            if (body == null) {
+                throw ShopApiProblem.ERP_UNAVAILABLE.exception();
+            }
+            return body;
+        });
+    }
+
+    void delete(String scope, Function<RestClient, RestClient.RequestHeadersSpec<?>> request) {
+        withToken(scope, request, spec -> {
+            if (!HttpStatus.NO_CONTENT.equals(spec.retrieve().toBodilessEntity().getStatusCode())) {
+                throw ShopApiProblem.ERP_UNAVAILABLE.exception();
+            }
+            return null;
+        });
+    }
+
+    private <T> T withToken(String scope, Function<RestClient, RestClient.RequestHeadersSpec<?>> request,
+                            Function<RestClient.RequestHeadersSpec<?>, T> receive) {
         var used = token(scope);
         try {
-            return read(request.apply(http), type, used);
+            return receive.apply(authorize(request.apply(http), used));
         } catch (RestClientResponseException error) {
             if (!HttpStatus.UNAUTHORIZED.equals(error.getStatusCode())) {
                 throw error;
             }
             invalidate(scope, used);
-            return read(request.apply(http), type, token(scope));
+            return receive.apply(authorize(request.apply(http), token(scope)));
         }
     }
 
-    private static <T> T read(RestClient.RequestHeadersSpec<?> request, Class<T> type, Token access) {
-        var body = request.headers(headers -> headers.setBearerAuth(access.value()))
-                .accept(MediaType.APPLICATION_JSON).retrieve().body(type);
-        if (body == null) {
-            throw ShopApiProblem.ERP_UNAVAILABLE.exception();
-        }
-        return body;
+    private static RestClient.RequestHeadersSpec<?> authorize(RestClient.RequestHeadersSpec<?> request, Token access) {
+        return request.headers(headers -> headers.setBearerAuth(access.value())).accept(MediaType.APPLICATION_JSON);
     }
 
     private synchronized void invalidate(String scope, Token used) {

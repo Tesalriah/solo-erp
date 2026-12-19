@@ -32,6 +32,8 @@ Shop 고객 인증을 사용하려면 Docker의 로컬 `.env` 또는 Shop 백엔
 
 Shop 모의 결제는 `POST /api/v1/orders/{orderId}/payments`로 요청합니다. 고객 JWT, `Idempotency-Key`, 본문의 `clientPaymentId`가 필요합니다. ERP에 등록한 Shop 서비스 계정에 `sales:read`, `sales:write`를 부여하면 결제 원장이 저장된 뒤 ERP 주문을 확정합니다.
 
+Shop 주문 취소는 `POST /api/v1/orders/{orderId}/cancellations`에 고객 JWT, `Idempotency-Key`, 선택적인 `reason`을 보냅니다. 결제·ERP 해제 결과를 기다리는 동안 주문은 `CANCEL_PENDING`입니다. 예약 해제와 필요한 전액 모의 환불이 끝나면 `CANCELLED`를 반환합니다. ERP에서 출고가 먼저 확정됐으면 `409 STATE_CONFLICT`를 반환합니다.
+
 ## 운영 지표 실행
 
 모니터링을 사용할 때 `.env`에 ERP·POS·Shop 지표 조회 비밀번호와 Grafana 운영자 비밀번호를 각각 다른 값으로 설정합니다. 설정 이름은 `.env.example`에서 확인할 수 있습니다.

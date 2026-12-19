@@ -4,9 +4,10 @@ import java.math.BigDecimal;
 import java.time.Instant;
 import java.util.Objects;
 
+import com.soloerp.shop.integration.ShopErpReservations;
 import com.soloerp.shop.integration.ShopErpSales;
 import com.soloerp.shop.order.repository.ShopOrderRepository;
-import com.soloerp.shop.payment.repository.ShopExpiredRefunds;
+import com.soloerp.shop.payment.repository.ShopFullRefunds;
 import com.soloerp.shop.payment.repository.ShopPaymentOutbox;
 import com.soloerp.shop.payment.repository.ShopPaymentOutbox.Type;
 import com.soloerp.shop.payment.repository.ShopPaymentOutbox.Work;
@@ -23,17 +24,20 @@ public class ShopPaymentDispatch {
     private final ShopOrderRepository orders;
     private final ShopPaymentOutbox outbox;
     private final ShopPaymentRepository payments;
-    private final ShopExpiredRefunds refunds;
+    private final ShopFullRefunds refunds;
     private final ShopErpSales erp;
+    private final ShopErpReservations reservations;
     private final TransactionTemplate transactions;
 
     ShopPaymentDispatch(ShopOrderRepository orders, ShopPaymentOutbox outbox, ShopPaymentRepository payments,
-                        ShopExpiredRefunds refunds, ShopErpSales erp, TransactionTemplate transactions) {
+                        ShopFullRefunds refunds, ShopErpSales erp, ShopErpReservations reservations,
+                        TransactionTemplate transactions) {
         this.orders = orders;
         this.outbox = outbox;
         this.payments = payments;
         this.refunds = refunds;
         this.erp = erp;
+        this.reservations = reservations;
         this.transactions = transactions;
     }
 
@@ -45,11 +49,15 @@ public class ShopPaymentDispatch {
         }
         Work work = claimed.get();
         try {
-            if (work.type() == Type.EXPIRED_REFUND) {
-                refund(work);
-            } else {
-                confirm(work);
+            switch (work.type()) {
+                case SALE_CONFIRM -> confirm(work);
+                case ORDER_CANCEL -> cancel(work);
+                case EXPIRED_REFUND, CANCEL_REFUND -> refund(work);
             }
+        } catch (ShopErpReservations.ReleaseFailure failure) {
+            retry(work, failure.getMessage(), failure.retryable());
+        } catch (ShopErpSales.Failure failure) {
+            retry(work, failure.getMessage(), failure.retryable());
         } catch (RefundUnverified failure) {
             retry(work, "REFUND_RESULT_UNVERIFIED", failure.retryable);
         } catch (TransientDataAccessException | DataAccessResourceFailureException | RecoverableDataAccessException unavailable) {
@@ -69,8 +77,6 @@ public class ShopPaymentDispatch {
             });
         } catch (ShopErpSales.ExpiredReservation expired) {
             enqueueRefund(work);
-        } catch (ShopErpSales.Failure failed) {
-            retry(work, failed.getMessage(), failed.retryable());
         }
     }
 
@@ -82,12 +88,63 @@ public class ShopPaymentDispatch {
             if (!outbox.finish(work, "SUCCEEDED", null, "RESERVATION_EXPIRED")) {
                 return false;
             }
-            orders.beginExpiryRefund(order);
+            orders.beginCancellation(order);
             outbox.add(key, Type.EXPIRED_REFUND, work.payload());
             return true;
         });
         if (Boolean.TRUE.equals(added)) {
             send(key);
+        }
+    }
+
+    private void cancel(Work work) {
+        long order = work.payload().order();
+        long payment = work.payload().payment();
+        var gate = transactions.execute(status -> {
+            String state = orders.lockPaymentState(order);
+            if ("SHIPPED".equals(state)) {
+                outbox.finish(work, "SUCCEEDED", null, "SHIPMENT_WON");
+                return false;
+            }
+            if ("CANCELLED".equals(state)
+                    || (payment != 0 && outbox.status(ShopPaymentOutbox.refundKey(payment)).isPresent())) {
+                // 만료 보상 작업이 환불을 담당하므로 고객 취소 요청에서 같은 결제를 다시 환불하지 않는다.
+                outbox.finish(work, "SUCCEEDED", null, null);
+                return false;
+            }
+            return "CANCEL_PENDING".equals(state);
+        });
+        if (!Boolean.TRUE.equals(gate)) {
+            return;
+        }
+        if (work.dependency() != null && outbox.status(work.dependency()).filter("SUCCEEDED"::equals).isEmpty()) {
+            retry(work, "PAYMENT_CONFIRMATION_UNVERIFIED", false);
+            return;
+        }
+        var cancellation = work.payload().cancellation();
+        boolean released = reservations.release(work.key(), cancellation.reservation(), cancellation.transaction(),
+                cancellation.location());
+        Instant shipped = released ? null : erp.shippedAt(cancellation.transaction(), cancellation.reservation(),
+                cancellation.location());
+        var refundKey = transactions.execute(status -> {
+            orders.lockPaymentState(order);
+            if (!outbox.finish(work, "SUCCEEDED", null, released ? null : "SHIPMENT_WON")) {
+                return null;
+            }
+            if (!released) {
+                orders.confirmPayment(order, shipped);
+            } else if (payment == 0) {
+                orders.finishCancellation(order);
+            } else {
+                String key = ShopPaymentOutbox.cancellationRefundKey(payment);
+                orders.setPaymentIntegration(order, "PENDING");
+                outbox.add(key, Type.CANCEL_REFUND, work.payload());
+                return key;
+            }
+            return null;
+        });
+        if (refundKey != null) {
+            send(refundKey);
         }
     }
 
@@ -102,9 +159,11 @@ public class ShopPaymentDispatch {
             if (!"CANCEL_PENDING".equals(state) || !"SUCCEEDED".equals(payment.view().status())) {
                 throw new RefundUnverified(false);
             }
-            var outcome = refunds.confirm(payment.id(), new BigDecimal(payment.view().amount()), work.recover());
+            String reason = work.type() == Type.EXPIRED_REFUND ? "RESERVATION_EXPIRED" : "ORDER_CANCELLED";
+            var outcome = refunds.confirm(payment.id(), new BigDecimal(payment.view().amount()), work.key(), reason,
+                    work.recover());
             switch (outcome) {
-                case SUCCEEDED -> orders.finishExpiryRefund(order);
+                case SUCCEEDED -> orders.finishCancellation(order);
                 case RETRY -> throw new RefundUnverified(true);
                 case MISMATCH -> throw new RefundUnverified(false);
             }

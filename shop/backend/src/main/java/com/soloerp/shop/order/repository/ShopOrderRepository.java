@@ -73,19 +73,21 @@ public class ShopOrderRepository {
 
     public void confirmPayment(long id, Instant shippedAt) {
         expectTransition(jdbc.sql("""
-                UPDATE orders SET status=:state,integration_status='SUCCEEDED',shipped_at=:shipped
-                WHERE id=:id AND status='PENDING_PAYMENT'
+                UPDATE orders SET integration_status=IF(status='CANCEL_PENDING' AND :shipped IS NULL,'PENDING','SUCCEEDED'),
+                    status=IF(status='CANCEL_PENDING' AND :shipped IS NULL,status,:state),shipped_at=:shipped
+                WHERE id=:id AND status IN ('PENDING_PAYMENT','CANCEL_PENDING')
                 """).param("state", shippedAt == null ? "CONFIRMED" : "SHIPPED")
                 .param("shipped", shippedAt == null ? null : utc(shippedAt)).param("id", id).update());
     }
 
-    public void beginExpiryRefund(long id) {
+    public void beginCancellation(long id) {
         expectTransition(jdbc.sql("""
-                UPDATE orders SET status='CANCEL_PENDING',integration_status='PENDING' WHERE id=:id AND status='PENDING_PAYMENT'
+                UPDATE orders SET status='CANCEL_PENDING',integration_status='PENDING'
+                WHERE id=:id AND status IN ('PENDING_PAYMENT','CONFIRMED','CANCEL_PENDING')
                 """).param("id", id).update());
     }
 
-    public void finishExpiryRefund(long id) {
+    public void finishCancellation(long id) {
         expectTransition(jdbc.sql("""
                 UPDATE orders SET status='CANCELLED',integration_status='SUCCEEDED',cancelled_at=UTC_TIMESTAMP(6)
                 WHERE id=:id AND status='CANCEL_PENDING'

@@ -55,6 +55,11 @@ public class ShopPaymentRepository {
                 .param("order", order).query(Boolean.class).single();
     }
 
+    public List<Payment> inEffect(long order) {
+        return jdbc.sql(PROJECTION + " WHERE p.order_id=:order AND p.status IN ('PENDING','SUCCEEDED') LIMIT 2")
+                .param("order", order).query(ShopPaymentRepository::map).list();
+    }
+
     public Payment capture(long order, String client, BigDecimal amount, Instant now) {
         String reference = "SHOP-PAY-" + UUID.randomUUID().toString().toUpperCase(Locale.ROOT);
         jdbc.sql("""
