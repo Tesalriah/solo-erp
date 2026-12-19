@@ -68,7 +68,7 @@ class ShopErpClient {
             return cached;
         }
         if (clientId.isBlank() || secret.isBlank()) {
-            throw ShopApiProblem.ERP_UNAVAILABLE.exception();
+            throw ShopApiProblem.ERP_CREDENTIALS_REJECTED.exception();
         }
         var form = new LinkedMultiValueMap<String, String>();
         form.add("grant_type", "client_credentials");
@@ -84,6 +84,12 @@ class ShopErpClient {
             var token = new Token(reply.accessToken(), started.plusSeconds(reply.seconds()));
             tokens.put(scope, token);
             return token;
+        } catch (RestClientResponseException failure) {
+            int status = failure.getStatusCode().value();
+            if (failure.getStatusCode().is4xxClientError() && status != 408 && status != 429) {
+                throw ShopApiProblem.ERP_CREDENTIALS_REJECTED.exception();
+            }
+            throw ShopApiProblem.ERP_UNAVAILABLE.exception();
         } catch (RestClientException unavailable) {
             throw ShopApiProblem.ERP_UNAVAILABLE.exception();
         }

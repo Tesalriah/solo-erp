@@ -4,8 +4,9 @@ import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.sql.Timestamp;
 import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
@@ -47,6 +48,59 @@ public class ShopOrderRepository {
     public Optional<Order> byId(long member, long id) {
         return jdbc.sql(PROJECTION + " WHERE o.member_id = :member AND o.id = :id")
                 .param("member", member).param("id", id).query(ShopOrderRepository::order).optional();
+    }
+
+    public Order requireVisible(long member, long id) {
+        return byId(member, id).filter(Order::reserved).orElseThrow(ShopApiProblem.ORDER_NOT_FOUND::exception);
+    }
+
+    // 결제와 취소가 같은 주문에 동시에 진행되지 않도록 회원 조건을 적용한 주문 행을 잠근다.
+    public Order lockForPayment(long member, long id) {
+        return jdbc.sql(PROJECTION +
+                " WHERE o.member_id=:member AND o.id=:id AND o.erp_reservation_id IS NOT NULL FOR UPDATE")
+                .param("member", member).param("id", id).query(ShopOrderRepository::order)
+                .optional().orElseThrow(ShopApiProblem.ORDER_NOT_FOUND::exception);
+    }
+
+    public String lockPaymentState(long id) {
+        return jdbc.sql("SELECT status FROM orders WHERE id=:id FOR UPDATE").param("id", id).query(String.class).single();
+    }
+
+    public void recordCapturedPayment(long id, Instant paidAt) {
+        expectTransition(jdbc.sql("UPDATE orders SET paid_at=:time,integration_status='PENDING' WHERE id=:id AND status='PENDING_PAYMENT'")
+                .param("time", utc(paidAt)).param("id", id).update());
+    }
+
+    public void confirmPayment(long id, Instant shippedAt) {
+        expectTransition(jdbc.sql("""
+                UPDATE orders SET status=:state,integration_status='SUCCEEDED',shipped_at=:shipped
+                WHERE id=:id AND status='PENDING_PAYMENT'
+                """).param("state", shippedAt == null ? "CONFIRMED" : "SHIPPED")
+                .param("shipped", shippedAt == null ? null : utc(shippedAt)).param("id", id).update());
+    }
+
+    public void beginExpiryRefund(long id) {
+        expectTransition(jdbc.sql("""
+                UPDATE orders SET status='CANCEL_PENDING',integration_status='PENDING' WHERE id=:id AND status='PENDING_PAYMENT'
+                """).param("id", id).update());
+    }
+
+    public void finishExpiryRefund(long id) {
+        expectTransition(jdbc.sql("""
+                UPDATE orders SET status='CANCELLED',integration_status='SUCCEEDED',cancelled_at=UTC_TIMESTAMP(6)
+                WHERE id=:id AND status='CANCEL_PENDING'
+                """).param("id", id).update());
+    }
+
+    public void setPaymentIntegration(long id, String state) {
+        jdbc.sql("UPDATE orders SET integration_status=:state WHERE id=:id AND status IN ('PENDING_PAYMENT','CANCEL_PENDING')")
+                .param("state", state).param("id", id).update();
+    }
+
+    private static void expectTransition(int updated) {
+        if (updated != 1) {
+            throw ShopApiProblem.PAYMENT_STATE_CONFLICT.exception();
+        }
     }
 
     // 회원의 장바구니 행을 잠근 트랜잭션에서 주문 키와 품목 스냅샷을 함께 기록한다.
@@ -93,7 +147,7 @@ public class ShopOrderRepository {
                 UPDATE orders SET erp_reservation_id = :reservation, reservation_expires_at = :expiry,
                     integration_status = 'SUCCEEDED', reservation_owner = NULL, reservation_lease_until = NULL
                 WHERE id = :order AND reservation_owner = :owner AND erp_reservation_id IS NULL
-                """).param("reservation", reservation.reservationId()).param("expiry", Timestamp.from(reservation.expiresAt()))
+                """).param("reservation", reservation.reservationId()).param("expiry", utc(reservation.expiresAt()))
                 .param("order", order).param("owner", owner).update() == 1;
     }
 
@@ -136,12 +190,17 @@ public class ShopOrderRepository {
     private static Order order(ResultSet row, int index) throws SQLException {
         return new Order(row.getLong("id"), row.getString("client_order_id"), row.getString("external_transaction_id"),
                 row.getString("warehouse_code"), row.getString("status"), row.getString("integration_status"),
-                row.getString("erp_reservation_id"), instant(row.getTimestamp("reservation_expires_at")),
-                row.getString("reservation_error"), instant(row.getTimestamp("shipped_at")));
+                row.getString("erp_reservation_id"), instant(row.getObject("reservation_expires_at", LocalDateTime.class)),
+                row.getString("reservation_error"), instant(row.getObject("shipped_at", LocalDateTime.class)));
     }
 
-    private static Instant instant(Timestamp value) {
-        return value == null ? null : value.toInstant();
+    // DB의 DATETIME에는 시간대가 없으므로 실행 JVM의 기본 시간대와 무관하게 UTC로 해석한다.
+    private static Instant instant(LocalDateTime value) {
+        return value == null ? null : value.toInstant(ZoneOffset.UTC);
+    }
+
+    private static LocalDateTime utc(Instant value) {
+        return LocalDateTime.ofInstant(value, ZoneOffset.UTC);
     }
 
     public record Order(long id, String clientOrderId, String transaction, String warehouse, String status,

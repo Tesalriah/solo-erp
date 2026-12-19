@@ -30,6 +30,8 @@ Shop 고객 인증을 사용하려면 Docker의 로컬 `.env` 또는 Shop 백엔
 
 미결제 주문은 고객 JWT와 고유한 `Idempotency-Key`를 보낸 `POST /api/v1/orders`에서 생성합니다. 본문에 `clientOrderId`를 지정합니다. ERP의 Shop 서비스 계정에는 물류센터와 `reservations:read`, `reservations:write`가 추가로 필요합니다. 응답의 `reservationExpiresAt`이 ERP 미결제 예약 만료 시각입니다.
 
+Shop 모의 결제는 `POST /api/v1/orders/{orderId}/payments`로 요청합니다. 고객 JWT, `Idempotency-Key`, 본문의 `clientPaymentId`가 필요합니다. ERP에 등록한 Shop 서비스 계정에 `sales:read`, `sales:write`를 부여하면 결제 원장이 저장된 뒤 ERP 주문을 확정합니다.
+
 ## 운영 지표 실행
 
 모니터링을 사용할 때 `.env`에 ERP·POS·Shop 지표 조회 비밀번호와 Grafana 운영자 비밀번호를 각각 다른 값으로 설정합니다. 설정 이름은 `.env.example`에서 확인할 수 있습니다.
