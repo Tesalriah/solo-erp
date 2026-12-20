@@ -13,11 +13,15 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.Base64;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import com.soloerp.shop.order.service.ShopShipmentRefresh;
 import com.soloerp.shop.payment.repository.ShopPaymentOutbox;
 import com.soloerp.shop.payment.service.ShopPaymentDispatch;
 import com.sun.net.httpserver.HttpExchange;
@@ -37,13 +41,16 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
-        properties = "shop.payments.retry-enabled=false")
+        properties = {"shop.payments.retry-enabled=false", "shop.shipments.sync-enabled=false"})
 @Testcontainers
 class ShopPaymentIntegrationTests {
     private static final ObjectMapper STUB_JSON = new ObjectMapper();
     private static final Map<String, String> ERP_MODE = new ConcurrentHashMap<>();
     private static final Map<String, String> ERP_SALES = new ConcurrentHashMap<>();
     private static final Map<String, AtomicInteger> ERP_WRITES = new ConcurrentHashMap<>();
+    private static final Map<String, Integer> LOOKUP_ERRORS = new ConcurrentHashMap<>();
+    private static final Map<String, AtomicInteger> LOOKUPS = new ConcurrentHashMap<>();
+    private static final Map<String, LookupGate> LOOKUP_GATES = new ConcurrentHashMap<>();
     private static final Map<String, String> RELEASE_MODE = new ConcurrentHashMap<>();
     private static final Map<String, String> RELEASE_KEYS = new ConcurrentHashMap<>();
     private static final Map<String, AtomicInteger> RELEASE_CALLS = new ConcurrentHashMap<>();
@@ -63,6 +70,9 @@ class ShopPaymentIntegrationTests {
 
     @Autowired
     ShopPaymentDispatch dispatch;
+
+    @Autowired
+    ShopShipmentRefresh shipments;
 
     private final HttpClient http = HttpClient.newHttpClient();
 
@@ -312,14 +322,12 @@ class ShopPaymentIntegrationTests {
         var order = order("cancel-shipped", 600);
         pay(order, "FIRST", "pay", 201);
         RELEASE_MODE.put(order.reservation(), "SHIPPED");
-        String shipped = "2026-12-19T12:30:00Z";
-        ERP_SALES.compute(order.transaction(), (tx, existing) -> existing.replace("\"status\":\"CONFIRMED\"",
-                "\"status\":\"SHIPPED\",\"shippedAt\":\"" + shipped + "\""));
+        var shipped = markShipped(order);
         assertEquals("STATE_CONFLICT", cancel(order, "{}", "cancel", 409).path("code").asString());
         assertEquals("STATE_CONFLICT", cancel(order, "{}", "cancel", 409).path("code").asString());
         var stored = get(order, "/api/v1/orders/" + order.id(), 200);
         assertEquals("SHIPPED", stored.path("status").asString());
-        assertEquals(shipped, stored.path("shippedAt").asString());
+        assertEquals(shipped, Instant.parse(stored.path("shippedAt").asString()));
         assertEquals(1, releases(order));
         assertEquals(0, refundCount(order));
     }
@@ -341,6 +349,106 @@ class ShopPaymentIntegrationTests {
         assertEquals("REQUIRES_REVIEW", cancel(denied, "{}", "cancel", 200).path("integrationStatus").asString());
         assertEquals(0, releases(denied));
         assertEquals(0, refundCount(denied));
+    }
+
+    // 상세 새로고침은 소유권을 확인하고 확정된 출고를 저장한다. 목록 필터도 저장된 같은 상태를 반환한다.
+    @Test
+    void detailRefreshPublishesShipmentAndRespectsOwnership() throws Exception {
+        var order = order("shipment-detail", 600);
+        var outsider = order("shipment-outsider", 600);
+        pay(order, "FIRST", "pay", 201);
+        var shipped = markShipped(order);
+        call("GET", order.orderPath(), null, outsider.token(), null, 404);
+        assertEquals(0, lookups(order));
+        assertEquals("SHIPPED", state(order));
+        var listed = get(order, "/api/v1/orders?status=SHIPPED", 200);
+        assertEquals(Long.toString(order.id()), listed.path("items").get(0).path("orderId").asString());
+        assertEquals(shipped, Instant.parse(listed.path("items").get(0).path("shippedAt").asString()));
+        assertEquals("SHIPPED", state(order));
+        assertEquals(1, lookups(order));
+    }
+
+    // 고객 주문 ID 검색은 상태 필터보다 먼저 조회하고 ERP가 실패하면 마지막 확인 값을 유지한다.
+    @Test
+    void clientOrderFilterRefreshesAfterErpRecovery() throws Exception {
+        var order = order("shipment-filter", 600);
+        pay(order, "FIRST", "pay", 201);
+        var shipped = markShipped(order);
+        LOOKUP_ERRORS.put(order.transaction(), 503);
+        var filtered = "/api/v1/orders?clientOrderId=" + order.transaction();
+        var pending = get(order, filtered + "&status=CONFIRMED", 200).path("items").get(0);
+        assertEquals("CONFIRMED", pending.path("status").asString());
+        assertEquals("RETRY_PENDING", pending.path("integrationStatus").asString());
+        assertTrue(pending.path("shippedAt").isNull());
+        assertTrue(get(order, filtered + "&status=SHIPPED", 200).path("items").isEmpty());
+        assertEquals(1, lookups(order));
+        LOOKUP_ERRORS.remove(order.transaction());
+        dueNow(order);
+        var complete = get(order, filtered + "&status=SHIPPED", 200).path("items").get(0);
+        assertEquals(shipped, Instant.parse(complete.path("shippedAt").asString()));
+        assertEquals("SUCCEEDED", complete.path("integrationStatus").asString());
+        assertEquals(2, lookups(order));
+    }
+
+    // 배경 작업은 식별자가 다른 ERP 결과를 저장하지 않고 후속 주문의 정상 출고는 반영한다.
+    @Test
+    void workerContinuesPastMismatchAndPersistsValidShipment() throws Exception {
+        var bad = order("shipment-mismatch", 600);
+        var good = order("shipment-worker", 600);
+        pay(bad, "FIRST", "pay", 201);
+        pay(good, "FIRST", "pay", 201);
+        markShipped(bad);
+        ERP_SALES.compute(bad.transaction(), (id, body) -> body.replace("\"locationId\":\"PAY-WH\"",
+                "\"locationId\":\"OTHER-WH\""));
+        var shipped = markShipped(good);
+        shipments.refreshDue();
+        assertEquals("CONFIRMED", storedState(bad));
+        assertEquals("REQUIRES_REVIEW", get(bad, bad.orderPath(), 200).path("integrationStatus").asString());
+        assertEquals("SHIPPED", storedState(good));
+        var listed = get(good, "/api/v1/orders?status=SHIPPED&size=1", 200);
+        assertEquals(shipped, Instant.parse(listed.path("items").get(0).path("shippedAt").asString()));
+    }
+
+    // 조회가 진행 중이어도 Shop DB에 잠금을 유지하지 않고 늦은 응답으로 취소 상태를 덮지 않는다.
+    @Test
+    void refreshDoesNotOverwriteCancellationDuringLookup() throws Exception {
+        var order = order("shipment-cancel-race", 600);
+        pay(order, "FIRST", "pay", 201);
+        markShipped(order);
+        var gate = new LookupGate(new CountDownLatch(1), new CountDownLatch(1));
+        LOOKUP_GATES.put(order.transaction(), gate);
+        var lookup = http.sendAsync(request("GET", order.orderPath(), null, order.token(), null),
+                HttpResponse.BodyHandlers.ofString());
+        try {
+            assertTrue(gate.entered().await(4, TimeUnit.SECONDS));
+            jdbc.sql("UPDATE orders SET status='CANCEL_PENDING' WHERE id=:id").param("id", order.id()).update();
+        } finally {
+            gate.release().countDown();
+        }
+        var response = lookup.get(6, TimeUnit.SECONDS);
+        assertEquals(200, response.statusCode(), response.body());
+        assertEquals("CANCEL_PENDING", json.readTree(response.body()).path("status").asString());
+        assertEquals("CANCEL_PENDING", storedState(order));
+    }
+
+    private String storedState(Fixture order) {
+        return jdbc.sql("SELECT status FROM orders WHERE id=:id").param("id", order.id()).query(String.class).single();
+    }
+
+    private void dueNow(Fixture order) {
+        jdbc.sql("UPDATE orders SET shipment_next_check_at=UTC_TIMESTAMP(6) WHERE id=:id")
+                .param("id", order.id()).update();
+    }
+
+    private static Instant markShipped(Fixture order) {
+        var shipped = Instant.now().truncatedTo(ChronoUnit.MICROS);
+        ERP_SALES.compute(order.transaction(), (tx, existing) -> existing.replace("\"status\":\"CONFIRMED\"",
+                "\"status\":\"SHIPPED\",\"shippedAt\":\"" + shipped + "\""));
+        return shipped;
+    }
+
+    private static int lookups(Fixture order) {
+        return LOOKUPS.getOrDefault(order.transaction(), new AtomicInteger()).get();
     }
 
     private JsonNode cancel(Fixture order, String body, String key, int status) throws Exception {
@@ -497,6 +605,25 @@ class ShopPaymentIntegrationTests {
                 return;
             }
             String tx = param(exchange.getRequestURI().getRawQuery(), "externalTransactionId");
+            LOOKUPS.computeIfAbsent(tx, ignored -> new AtomicInteger()).incrementAndGet();
+            if (LOOKUP_ERRORS.containsKey(tx)) {
+                reply(exchange, LOOKUP_ERRORS.get(tx), "{}");
+                return;
+            }
+            var gate = LOOKUP_GATES.remove(tx);
+            if (gate != null) {
+                gate.entered().countDown();
+                try {
+                    if (!gate.release().await(3, TimeUnit.SECONDS)) {
+                        reply(exchange, 504, "{}");
+                        return;
+                    }
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    reply(exchange, 504, "{}");
+                    return;
+                }
+            }
             reply(exchange, 200, "{\"items\":[" + ERP_SALES.getOrDefault(tx, "") + "],\"hasNext\":false}");
             return;
         }
@@ -544,7 +671,14 @@ class ShopPaymentIntegrationTests {
         }
     }
 
+    private record LookupGate(CountDownLatch entered, CountDownLatch release) {
+    }
+
     private record Fixture(long id, String transaction, String token) {
+        String orderPath() {
+            return "/api/v1/orders/" + id;
+        }
+
         String cancellationPath() {
             return "/api/v1/orders/" + id + "/cancellations";
         }

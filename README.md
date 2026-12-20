@@ -32,6 +32,8 @@ Shop 고객 인증을 사용하려면 Docker의 로컬 `.env` 또는 Shop 백엔
 
 Shop 모의 결제는 `POST /api/v1/orders/{orderId}/payments`로 요청합니다. 고객 JWT, `Idempotency-Key`, 본문의 `clientPaymentId`가 필요합니다. ERP에 등록한 Shop 서비스 계정에 `sales:read`, `sales:write`를 부여하면 결제 원장이 저장된 뒤 ERP 주문을 확정합니다.
 
+Shop은 ERP 출고가 확인되면 본인 주문 상세와 목록에 `SHIPPED`와 출고 시각을 반영합니다. ERP 조회가 지연되면 마지막으로 확인한 주문 상태와 함께 `integrationStatus`를 반환합니다.
+
 Shop 주문 취소는 `POST /api/v1/orders/{orderId}/cancellations`에 고객 JWT, `Idempotency-Key`, 선택적인 `reason`을 보냅니다. 결제·ERP 해제 결과를 기다리는 동안 주문은 `CANCEL_PENDING`입니다. 예약 해제와 필요한 전액 모의 환불이 끝나면 `CANCELLED`를 반환합니다. ERP에서 출고가 먼저 확정됐으면 `409 STATE_CONFLICT`를 반환합니다.
 
 ## 운영 지표 실행
