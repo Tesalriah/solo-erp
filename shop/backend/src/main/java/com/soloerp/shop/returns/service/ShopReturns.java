@@ -2,6 +2,7 @@ package com.soloerp.shop.returns.service;
 
 import java.math.BigDecimal;
 import java.time.Instant;
+import java.time.Duration;
 import java.time.temporal.ChronoUnit;
 import java.util.List;
 import java.util.Locale;
@@ -16,6 +17,7 @@ import com.soloerp.shop.integration.ShopErpReturns.Result;
 import com.soloerp.shop.integration.ShopErpReturns.Submission;
 import com.soloerp.shop.order.repository.ShopOrderRepository;
 import com.soloerp.shop.order.service.ShopOrders;
+import com.soloerp.shop.payment.service.ShopPartialRefunds;
 import com.soloerp.shop.returns.dto.ShopReturn;
 import com.soloerp.shop.returns.dto.ShopReturn.Request;
 import com.soloerp.shop.returns.repository.ShopReturnRepository;
@@ -33,15 +35,17 @@ public class ShopReturns {
     private final ShopOrders orderReads;
     private final ShopErpInventory inventory;
     private final ShopErpReturns erp;
+    private final ShopPartialRefunds partialRefunds;
     private final TransactionTemplate tx;
 
     ShopReturns(ShopReturnRepository returns, ShopOrderRepository orders, ShopOrders orderReads,
-                ShopErpInventory inventory, ShopErpReturns erp, TransactionTemplate tx) {
+                ShopErpInventory inventory, ShopErpReturns erp, ShopPartialRefunds partialRefunds, TransactionTemplate tx) {
         this.returns = returns;
         this.orders = orders;
         this.orderReads = orderReads;
         this.inventory = inventory;
         this.erp = erp;
+        this.partialRefunds = partialRefunds;
         this.tx = tx;
     }
 
@@ -152,6 +156,23 @@ public class ShopReturns {
         return synchronize(member, row, erp.detail(row.erpReference()));
     }
 
+    // 고객이 주문을 다시 열지 않아도 ERP에서 검수한 건을 발견한다.
+    public void refreshDueRefunds() {
+        long start = System.nanoTime();
+        for (var row : returns.dueForRefundCheck()) {
+            if (System.nanoTime() - start >= Duration.ofSeconds(2).toNanos()) {
+                return;
+            }
+            if (returns.claimRefundCheck(row.id())) {
+                try {
+                    refresh(row.member(), row);
+                } catch (ShopApiProblem.Failure unavailable) {
+                    return;
+                }
+            }
+        }
+    }
+
     private ShopReturn synchronize(long member, Row row, Result remote) {
         String warehouse = row.warehouse() == null ? inventory.warehouse() : row.warehouse();
         if (!row.reference().equals(remote.externalReturnId()) || !row.transaction().equals(remote.externalTransactionId())
@@ -161,7 +182,8 @@ public class ShopReturns {
                 || !requested(view(row)).equals(ShopReturn.sorted(remote.items().stream().map(ShopReturn.Line::requested).toList()))) {
             throw ShopApiProblem.ERP_UNAVAILABLE.exception();
         }
-        var amount = erp.refundedAmount(remote);
+        var refundedItems = erp.refundedItems(remote);
+        var amount = refundedItems.values().stream().reduce(BigDecimal.ZERO, BigDecimal::add);
         var priceByItem = returns.originals(row.order()).stream().collect(Collectors.toMap(
                 item -> item.externalItemId().toUpperCase(Locale.ROOT), item -> item.paid()));
         var cap = remote.items().stream().filter(line -> (long) line.normalQuantity() + line.defectiveQuantity() > 0)
@@ -171,13 +193,16 @@ public class ShopReturns {
             throw ShopApiProblem.ERP_UNAVAILABLE.exception();
         }
         return Objects.requireNonNull(tx.execute(status -> {
+            orders.lockPaymentState(row.order());
             var latest = find(member, row.order(), row.id(), true);
             if (latest.erpReference() != null && !latest.erpReference().equals(remote.returnId())) {
                 throw ShopApiProblem.ERP_UNAVAILABLE.exception();
             }
             // 접수·검수·환불 응답이 늦게 도착해도 이미 저장한 상태와 금액을 되돌리지 않는다.
             if (latest.failure() == null && canApply(latest, remote, amount)) {
-                returns.synchronize(row.id(), remote, amount);
+                returns.synchronize(row.id(), remote, amount, refundedItems);
+                latest = find(member, row.order(), row.id(), false);
+                partialRefunds.stage(latest);
                 latest = find(member, row.order(), row.id(), false);
             }
             return view(latest);

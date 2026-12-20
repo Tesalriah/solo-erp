@@ -6,8 +6,11 @@ import java.util.Objects;
 
 import com.soloerp.shop.integration.ShopErpReservations;
 import com.soloerp.shop.integration.ShopErpSales;
+import com.soloerp.shop.integration.ShopErpReturns;
 import com.soloerp.shop.order.repository.ShopOrderRepository;
 import com.soloerp.shop.payment.repository.ShopFullRefunds;
+import com.soloerp.shop.payment.repository.ShopPartialRefundRepository;
+import com.soloerp.shop.returns.repository.ShopReturnRepository;
 import com.soloerp.shop.payment.repository.ShopPaymentOutbox;
 import com.soloerp.shop.payment.repository.ShopPaymentOutbox.Type;
 import com.soloerp.shop.payment.repository.ShopPaymentOutbox.Work;
@@ -27,17 +30,24 @@ public class ShopPaymentDispatch {
     private final ShopFullRefunds refunds;
     private final ShopErpSales erp;
     private final ShopErpReservations reservations;
+    private final ShopErpReturns erpReturns;
+    private final ShopPartialRefundRepository partialRefunds;
+    private final ShopReturnRepository returns;
     private final TransactionTemplate transactions;
 
     ShopPaymentDispatch(ShopOrderRepository orders, ShopPaymentOutbox outbox, ShopPaymentRepository payments,
                         ShopFullRefunds refunds, ShopErpSales erp, ShopErpReservations reservations,
-                        TransactionTemplate transactions) {
+                        ShopErpReturns erpReturns, ShopPartialRefundRepository partialRefunds,
+                        ShopReturnRepository returns, TransactionTemplate transactions) {
         this.orders = orders;
         this.outbox = outbox;
         this.payments = payments;
         this.refunds = refunds;
         this.erp = erp;
         this.reservations = reservations;
+        this.erpReturns = erpReturns;
+        this.partialRefunds = partialRefunds;
+        this.returns = returns;
         this.transactions = transactions;
     }
 
@@ -53,8 +63,11 @@ public class ShopPaymentDispatch {
                 case SALE_CONFIRM -> confirm(work);
                 case ORDER_CANCEL -> cancel(work);
                 case EXPIRED_REFUND, CANCEL_REFUND -> refund(work);
+                case RETURN_REFUND -> confirmPartialRefund(work);
             }
         } catch (ShopErpReservations.ReleaseFailure failure) {
+            retry(work, failure.getMessage(), failure.retryable());
+        } catch (ShopErpReturns.RefundFailure failure) {
             retry(work, failure.getMessage(), failure.retryable());
         } catch (ShopErpSales.Failure failure) {
             retry(work, failure.getMessage(), failure.retryable());
@@ -170,6 +183,18 @@ public class ShopPaymentDispatch {
         });
     }
 
+    private void confirmPartialRefund(Work work) {
+        var refund = work.payload().returnRefund();
+        String reference = erpReturns.confirmRefund(refund.erpReturn(), refund.submission(), work.recover());
+        transactions.executeWithoutResult(status -> {
+            orders.lockPaymentState(work.payload().order());
+            if (outbox.finish(work, "SUCCEEDED", null, null)) {
+                partialRefunds.complete(refund.id(), work.key(), reference);
+                returns.finishRefund(refund.id(), refund.completedTotal());
+            }
+        });
+    }
+
     private void retry(Work work, String code, boolean retryable) {
         Instant next = retryable && work.attempts() < RETRY_SECONDS.length
                 ? Instant.now().plusSeconds(RETRY_SECONDS[work.attempts()]) : null;
@@ -177,7 +202,11 @@ public class ShopPaymentDispatch {
         transactions.executeWithoutResult(status -> {
             orders.lockPaymentState(work.payload().order());
             if (outbox.finish(work, state, next, code)) {
-                orders.setPaymentIntegration(work.payload().order(), state);
+                if (work.type() == Type.RETURN_REFUND) {
+                    returns.refundIntegration(work.payload().returnRefund().id(), state);
+                } else {
+                    orders.setPaymentIntegration(work.payload().order(), state);
+                }
             }
         });
     }
