@@ -9,6 +9,8 @@ import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.Optional;
 
 import com.soloerp.shop.integration.ShopErpReturns.Result;
@@ -22,7 +24,7 @@ public class ShopReturnRepository {
             SELECT r.id,r.order_id,r.return_reference,r.erp_return_reference,r.status,r.requested_at,
                    COALESCE(r.client_return_id,r.return_reference) AS client_reference,
                    COALESCE(r.warehouse_code,o.warehouse_code) AS warehouse_code,
-                   o.external_transaction_id,r.submission_failure,r.refunded_amount
+                   o.external_transaction_id,r.submission_failure,r.refunded_amount,r.refund_integration_status,o.member_id
             FROM order_return r JOIN orders o ON o.id=r.order_id
             """;
     private final JdbcClient jdbc;
@@ -106,7 +108,39 @@ public class ShopReturnRepository {
                 """).param("id", id).param("problem", problem).update();
     }
 
-    public void synchronize(long id, Result result, BigDecimal amount) {
+    public List<Row> dueForRefundCheck() {
+        return jdbc.sql(BASE + """
+                WHERE r.status IN ('REQUESTED','INSPECTED','REFUND_PENDING') AND r.erp_return_reference IS NOT NULL
+                    AND r.refund_integration_status IS NULL
+                    AND (r.refund_next_check_at IS NULL OR r.refund_next_check_at<=UTC_TIMESTAMP(6))
+                ORDER BY r.refund_next_check_at,r.id LIMIT 20
+                """).query(ShopReturnRepository::map).list();
+    }
+
+    // 서버가 재시작해도 같은 반품을 계속 확인할 수 있도록 다음 조회 시각을 DB에 저장한다.
+    public boolean claimRefundCheck(long id) {
+        return jdbc.sql("""
+                UPDATE order_return SET refund_next_check_at=UTC_TIMESTAMP(6)+INTERVAL 30 SECOND
+                WHERE id=:id AND status IN ('REQUESTED','INSPECTED','REFUND_PENDING')
+                    AND refund_integration_status IS NULL
+                    AND (refund_next_check_at IS NULL OR refund_next_check_at<=UTC_TIMESTAMP(6))
+                """).param("id", id).update() == 1;
+    }
+
+    public void refundIntegration(long id, String state) {
+        jdbc.sql("UPDATE order_return SET refund_integration_status=:state WHERE id=:id")
+                .param("id", id).param("state", state).update();
+    }
+
+    public void finishRefund(long id, BigDecimal total) {
+        jdbc.sql("""
+                UPDATE order_return SET refund_integration_status='SUCCEEDED',status='REFUNDED',
+                    refunded_amount=GREATEST(refunded_amount,:total)
+                WHERE id=:id AND status IN ('INSPECTED','REFUND_PENDING','REFUNDED')
+                """).param("id", id).param("total", total).update();
+    }
+
+    public void synchronize(long id, Result result, BigDecimal amount, Map<String, BigDecimal> refundedItems) {
         jdbc.sql("""
                 UPDATE order_return SET erp_return_reference=:reference,status=:state,inspected_at=:inspected,refunded_amount=:amount
                 WHERE id=:id
@@ -116,10 +150,12 @@ public class ShopReturnRepository {
         for (var line : result.items()) {
             jdbc.sql("""
                     UPDATE order_return_item r JOIN order_item o ON o.id=r.order_item_id
-                    SET r.normal_quantity=:normal,r.defective_quantity=:defective
+                    SET r.normal_quantity=:normal,r.defective_quantity=:defective,
+                        r.erp_refunded_amount=COALESCE(:refunded,r.erp_refunded_amount)
                     WHERE r.order_return_id=:id AND o.external_item_id=:item
                     """).param("id", id).param("item", line.externalItemId())
-                    .param("normal", line.normalQuantity()).param("defective", line.defectiveQuantity()).update();
+                    .param("normal", line.normalQuantity()).param("defective", line.defectiveQuantity())
+                    .param("refunded", refundedItems.get(line.externalItemId().toUpperCase(Locale.ROOT)), Types.DECIMAL).update();
         }
     }
 
@@ -127,7 +163,8 @@ public class ShopReturnRepository {
         return new Row(r.getLong("id"), r.getLong("order_id"), r.getString("return_reference"),
                 r.getString("client_reference"), r.getString("erp_return_reference"), r.getString("status"),
                 r.getObject("requested_at", LocalDateTime.class).toInstant(ZoneOffset.UTC), r.getString("warehouse_code"),
-                r.getString("external_transaction_id"), r.getString("submission_failure"), r.getBigDecimal("refunded_amount"));
+                r.getString("external_transaction_id"), r.getString("submission_failure"), r.getBigDecimal("refunded_amount"),
+                r.getString("refund_integration_status"), r.getLong("member_id"));
     }
 
     private static LocalDateTime utc(Instant value) {
@@ -135,14 +172,19 @@ public class ShopReturnRepository {
     }
 
     public record Row(long id, long order, String reference, String client, String erpReference, String status,
-                      Instant received, String warehouse, String transaction, String failure, BigDecimal refunded) {
+                      Instant received, String warehouse, String transaction, String failure, BigDecimal refunded,
+                      String refundIntegration, long member) {
         public ShopReturn view(List<ShopReturn.Line> items) {
             String refundStatus = switch (status) {
                 case "REFUND_PENDING" -> "PENDING";
                 case "REFUNDED" -> "SUCCEEDED";
                 default -> null;
             };
-            return new ShopReturn(Long.toString(id), client, status, received, items, refundStatus, refunded.toPlainString());
+            if (refundStatus == null && ("PENDING".equals(refundIntegration) || "RETRY_PENDING".equals(refundIntegration))) {
+                refundStatus = "PENDING";
+            }
+            return new ShopReturn(Long.toString(id), client, status, received, items, refundStatus, refunded.toPlainString(),
+                    refundIntegration);
         }
     }
 

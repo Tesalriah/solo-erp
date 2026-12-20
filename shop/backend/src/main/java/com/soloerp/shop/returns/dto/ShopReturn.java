@@ -14,7 +14,7 @@ import tools.jackson.databind.JsonNode;
 
 /** Shop 회원에게 공개할 반품 상태와 원주문 기준 검수 수량·환불 금액이다. */
 public record ShopReturn(String returnId, String clientReturnId, String status, Instant requestedAt,
-                         List<Line> items, String refundStatus, String refundedAmount) {
+                         List<Line> items, String refundStatus, String refundedAmount, String refundIntegrationStatus) {
     private static final Pattern IDENTIFIER = Pattern.compile("[A-Za-z0-9_-]{1,64}");
 
     /** 최초 접수 본문에는 고객 반품 식별자와 원주문 품목별 수량을 받는다. */

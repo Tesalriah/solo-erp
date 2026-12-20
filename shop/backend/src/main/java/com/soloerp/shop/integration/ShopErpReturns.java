@@ -2,7 +2,9 @@ package com.soloerp.shop.integration;
 
 import java.math.BigDecimal;
 import java.time.Instant;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Map;
 import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
@@ -77,9 +79,9 @@ public class ShopErpReturns {
         }
     }
 
-    public BigDecimal refundedAmount(Result result) {
+    public Map<String, BigDecimal> refundedItems(Result result) {
         if (!"REFUND_PENDING".equals(result.status()) && !"REFUNDED".equals(result.status())) {
-            return BigDecimal.ZERO;
+            return Map.of();
         }
         var accepted = new HashSet<String>();
         for (var line : result.items()) {
@@ -89,7 +91,7 @@ public class ShopErpReturns {
         }
         try {
             var seen = new HashSet<String>();
-            BigDecimal total = BigDecimal.ZERO;
+            var amounts = new HashMap<String, BigDecimal>();
             boolean more;
             int page = 0;
             do {
@@ -111,15 +113,14 @@ public class ShopErpReturns {
                                 || !line.amount().matches("0|[1-9][0-9]{0,14}")) {
                             throw ShopApiProblem.ERP_UNAVAILABLE.exception();
                         }
-                        total = total.add(new BigDecimal(line.amount()));
+                        if (amounts.putIfAbsent(line.externalItemId().toUpperCase(Locale.ROOT), new BigDecimal(line.amount())) != null) {
+                            throw ShopApiProblem.ERP_UNAVAILABLE.exception();
+                        }
                     }
                 }
                 more = refunds.hasNext();
             } while (more);
-            if (total.precision() > 15) {
-                throw ShopApiProblem.ERP_UNAVAILABLE.exception();
-            }
-            return total;
+            return Map.copyOf(amounts);
         } catch (RestClientException failed) {
             throw ShopApiProblem.ERP_UNAVAILABLE.exception();
         }
@@ -132,6 +133,48 @@ public class ShopErpReturns {
             throw ShopApiProblem.ERP_UNAVAILABLE.exception();
         }
         return result;
+    }
+
+    // 불명확한 결과는 같은 환불 식별자로 조회한 뒤 전송한다.
+    public String confirmRefund(String returnId, RefundSubmission request, boolean recover) {
+        try {
+            if (recover) {
+                var page = erp.request("returns:read", http -> http.get().uri(uri -> uri.path(PATH)
+                        .pathSegment("{id}", "refund-confirmations").queryParam("externalRefundId", "{refund}")
+                        .queryParam("size", 2).build(returnId, request.externalRefundId())), RefundPage.class);
+                if (page.items() == null || page.items().size() > 1 || page.hasNext()) {
+                    throw new RefundFailure("ERP_REFUND_MISMATCH", false);
+                }
+                if (!page.items().isEmpty()) {
+                    return verifyRefund(returnId, request, page.items().getFirst());
+                }
+            }
+            var refund = erp.request("returns:write", http -> http.post().uri(PATH + "/{id}/refund-confirmations", returnId)
+                    .header("Idempotency-Key", request.externalRefundId()).contentType(MediaType.APPLICATION_JSON)
+                    .body(request), Refund.class);
+            return verifyRefund(returnId, request, refund);
+        } catch (RestClientResponseException failure) {
+            int status = failure.getStatusCode().value();
+            boolean retry = status >= 500 || status == 408 || status == 429
+                    || (status == 409 && "OPERATION_IN_PROGRESS".equals(code(failure)));
+            throw new RefundFailure("ERP_HTTP_" + status, retry);
+        } catch (RestClientException failure) {
+            throw new RefundFailure("ERP_UNAVAILABLE", true);
+        } catch (ShopApiProblem.Failure failure) {
+            boolean denied = failure.problem() == ShopApiProblem.ERP_CREDENTIALS_REJECTED;
+            throw new RefundFailure(denied ? "ERP_CREDENTIALS_REJECTED" : "ERP_UNAVAILABLE", !denied);
+        }
+    }
+
+    private static String verifyRefund(String returnId, RefundSubmission request, Refund refund) {
+        if (refund == null || refund.refundId() == null || !returnId.equals(refund.returnId())
+                || !request.externalRefundId().equals(refund.externalRefundId())
+                || !request.completedAt().equals(refund.completedAt()) || refund.items() == null
+                || request.items().size() != refund.items().size()
+                || !new HashSet<>(request.items()).equals(new HashSet<>(refund.items()))) {
+            throw new RefundFailure("ERP_REFUND_MISMATCH", false);
+        }
+        return refund.refundId();
     }
 
     private String code(RestClientResponseException error) {
@@ -153,9 +196,26 @@ public class ShopErpReturns {
     private record RefundPage(List<Refund> items, boolean hasNext) {
     }
 
-    private record Refund(String refundId, String returnId, List<Amount> items) {
+    private record Refund(String refundId, String returnId, String externalRefundId, Instant completedAt, List<Amount> items) {
     }
 
-    private record Amount(String externalItemId, String amount) {
+    /** Shop 원장에서 완료한 환불의 고정 식별자·시각과 품목별 금액이다. */
+    public record RefundSubmission(String externalRefundId, Instant completedAt, List<Amount> items) {
+    }
+
+    public record Amount(String externalItemId, String amount) {
+    }
+
+    public static final class RefundFailure extends RuntimeException {
+        private final boolean retryable;
+
+        RefundFailure(String code, boolean retryable) {
+            super(code);
+            this.retryable = retryable;
+        }
+
+        public boolean retryable() {
+            return retryable;
+        }
     }
 }

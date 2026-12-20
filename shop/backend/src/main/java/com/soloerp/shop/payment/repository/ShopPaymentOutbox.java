@@ -5,11 +5,13 @@ import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
 import java.sql.Types;
+import java.math.BigDecimal;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
 
 import com.soloerp.shop.integration.ShopErpSales.Confirmation;
+import com.soloerp.shop.integration.ShopErpReturns.RefundSubmission;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Repository;
 import tools.jackson.databind.ObjectMapper;
@@ -99,16 +101,28 @@ public class ShopPaymentOutbox {
         return "shop-cancel-refund-" + payment;
     }
 
-    public enum Type { SALE_CONFIRM, EXPIRED_REFUND, ORDER_CANCEL, CANCEL_REFUND }
+    public enum Type { SALE_CONFIRM, EXPIRED_REFUND, ORDER_CANCEL, CANCEL_REFUND, RETURN_REFUND }
 
-    public record Payload(long order, long payment, Confirmation confirmation, Cancellation cancellation) {
+    public record Payload(long order, long payment, Confirmation confirmation, Cancellation cancellation,
+                          ReturnRefund returnRefund) {
         public Payload(long order, long payment, Confirmation confirmation) {
-            this(order, payment, confirmation, null);
+            this(order, payment, confirmation, null, null);
+        }
+
+        public Payload(long order, long payment, Confirmation confirmation, Cancellation cancellation) {
+            this(order, payment, confirmation, cancellation, null);
         }
 
         String externalTransactionId() {
+            if (returnRefund != null) {
+                return returnRefund.transaction();
+            }
             return cancellation == null ? confirmation.externalTransactionId() : cancellation.transaction();
         }
+    }
+
+    public record ReturnRefund(long id, String erpReturn, String transaction, BigDecimal completedTotal,
+                               RefundSubmission submission) {
     }
 
     public record Cancellation(String transaction, String reservation, String location) {

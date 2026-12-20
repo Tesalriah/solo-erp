@@ -36,7 +36,7 @@ Shop은 ERP 출고가 확인되면 본인 주문 상세와 목록에 `SHIPPED`�
 
 Shop 주문 취소는 `POST /api/v1/orders/{orderId}/cancellations`에 고객 JWT, `Idempotency-Key`, 선택적인 `reason`을 보냅니다. 결제·ERP 해제 결과를 기다리는 동안 주문은 `CANCEL_PENDING`입니다. 예약 해제와 필요한 전액 모의 환불이 끝나면 `CANCELLED`를 반환합니다. ERP에서 출고가 먼저 확정됐으면 `409 STATE_CONFLICT`를 반환합니다.
 
-Shop 부분 반품은 출고 후 7일 이내에 `POST /api/v1/orders/{orderId}/returns`로 접수합니다. 고객 JWT와 `Idempotency-Key`, 고객 반품 ID, 원주문 품목 ID와 수량을 보냅니다. ERP Shop 서비스 계정에 `returns:write`와 `returns:read`를 부여하면 반품 접수와 검수·완료 환불 상태 조회를 사용할 수 있습니다.
+Shop 부분 반품은 출고 후 7일 이내에 `POST /api/v1/orders/{orderId}/returns`로 접수합니다. 고객 JWT와 `Idempotency-Key`, 고객 반품 ID, 원주문 품목 ID와 수량을 보냅니다. ERP Shop 서비스 계정에 `returns:write`와 `returns:read`를 부여하면 반품 접수와 검수·완료 환불 상태 조회를 사용할 수 있습니다. 검수 승인 후 Shop이 부분 모의 환불을 기록하고 ERP에 완료를 전송합니다. ERP 반영 상태는 반품 응답의 `refundIntegrationStatus`로 확인합니다.
 
 ## 운영 지표 실행
 

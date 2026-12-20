@@ -58,6 +58,8 @@ class ShopPaymentIntegrationTests {
     private static final Map<String, AtomicInteger> RETURN_WRITES = new ConcurrentHashMap<>();
     private static final Map<String, String> RETURN_MODES = new ConcurrentHashMap<>();
     private static final Map<String, String> REFUND_RESULTS = new ConcurrentHashMap<>();
+    private static final Map<String, String> PARTIAL_MODES = new ConcurrentHashMap<>();
+    private static final Map<String, AtomicInteger> PARTIAL_WRITES = new ConcurrentHashMap<>();
     private static final AtomicInteger RETURN_IDS = new AtomicInteger();
     private static final HttpServer ERP = startErp();
 
@@ -480,11 +482,7 @@ class ShopPaymentIntegrationTests {
         var original = RETURN_RESULTS.get(reference);
         var pending = original.replace("\"status\":\"REQUESTED\"", "\"status\":\"REFUND_PENDING\"")
                 .replace("\"normalQuantity\":0,\"defectiveQuantity\":0", "\"normalQuantity\":1,\"defectiveQuantity\":1");
-        RETURN_RESULTS.put(reference, pending);
-        var refreshed = get(order, order.returnsPath() + "?clientReturnId=RETURN-LOST", 200).path("items").get(0);
-        assertEquals("REFUND_PENDING", refreshed.path("status").asString());
-        assertEquals("PENDING", refreshed.path("refundStatus").asString());
-        assertEquals(1, refreshed.path("items").get(0).path("defectiveQuantity").asInt());
+
         String erpId = STUB_JSON.readTree(original).path("returnId").asString();
         REFUND_RESULTS.put(erpId, """
                 {"items":[{"refundId":"RF-1","returnId":"%s","items":[{"externalItemId":"LINE-1","amount":"6000"}]}],"hasNext":false}
@@ -494,6 +492,8 @@ class ShopPaymentIntegrationTests {
         var refunded = get(order, path, 200);
         assertEquals("REFUNDED", refunded.path("status").asString());
         assertEquals("6000", refunded.path("refundedAmount").asString());
+        assertEquals(1, refunded.path("items").get(0).path("defectiveQuantity").asInt());
+        assertEquals(0, refundCount(order));
         assertEquals("SUCCEEDED", refunded.path("refundStatus").asString());
         RETURN_RESULTS.put(reference, original);
         assertEquals(refunded, get(order, path, 200));
@@ -514,6 +514,80 @@ class ShopPaymentIntegrationTests {
         }
         assertEquals(1, RETURN_WRITES.get(order.transaction()).get());
         assertEquals("REJECTED", get(order, order.returnsPath(), 200).path("items").get(0).path("status").asString());
+    }
+
+    // 원 단위 나머지는 누적 금액에 포함하고, ERP 응답을 잃어도 환불은 다시 만들지 않는다.
+    @Test
+    void partialRefundRoundingAndResponseRecoveryAreIdempotent() throws Exception {
+        var order = order("partial-round", 600);
+        jdbc.sql("UPDATE order_item SET quantity=3,paid_amount=10000 WHERE order_id=:id")
+                .param("id", order.id()).update();
+        pay(order, "FIRST", "pay", 201);
+        markShipped(order);
+        var first = preparePartial(order, "ROUND-FIRST", 1, 1, 0, null);
+        dispatch.send(first.key());
+        var firstResult = get(order, first.path(), 200);
+        assertEquals("3333", firstResult.path("refundedAmount").asString());
+        assertEquals("SUCCEEDED", firstResult.path("refundIntegrationStatus").asString());
+
+        var second = preparePartial(order, "ROUND-SECOND", 2, 1, 1, "LOST");
+        dispatch.send(second.key());
+        assertDelay(second.key(), 5);
+        assertEquals(2, refundCount(order));
+        resume(second.key());
+        var finalResult = get(order, second.path(), 200);
+        assertEquals("REFUNDED", finalResult.path("status").asString());
+        assertEquals("6667", finalResult.path("refundedAmount").asString());
+        assertEquals("SUCCEEDED", finalResult.path("refundIntegrationStatus").asString());
+        assertEquals(1, PARTIAL_WRITES.get(second.erpId()).get());
+        var totals = jdbc.sql("""
+                SELECT SUM(r.amount),COUNT(r.erp_refund_reference) FROM refund r JOIN payment p ON p.id=r.payment_id
+                WHERE p.order_id=:id AND r.purpose='PARTIAL_RETURN'
+                """).param("id", order.id()).query((row, index) -> row.getInt(1) + "/" + row.getInt(2)).single();
+        assertEquals("10000/2", totals);
+    }
+
+    // ERP 장애가 계속돼도 Shop 환불 원장은 보존하며 제한된 재시도 뒤 운영 확인으로 표시한다.
+    @Test
+    void partialRefundRetriesWithoutRepeatingTheLocalRefund() throws Exception {
+        var order = order("partial-denied", 600);
+        pay(order, "FIRST", "pay", 201);
+        markShipped(order);
+        var refund = preparePartial(order, "RETRY", 1, 0, 1, "UNAVAILABLE");
+        dispatch.send(refund.key());
+        for (int delay : new int[]{5, 30, 120}) {
+            assertDelay(refund.key(), delay);
+            resume(refund.key());
+        }
+        assertEquals("REQUIRES_REVIEW", eventState(refund.key()));
+        var result = get(order, refund.path(), 200);
+        assertEquals("INSPECTED", result.path("status").asString());
+        assertEquals("REQUIRES_REVIEW", result.path("refundIntegrationStatus").asString());
+        assertEquals(4, PARTIAL_WRITES.get(refund.erpId()).get());
+        assertEquals(1, refundCount(order));
+        assertEquals(0, jdbc.sql("SELECT COUNT(*) FROM refund WHERE refund_reference=:ref AND erp_refund_reference IS NOT NULL")
+                .param("ref", refund.key()).query(Integer.class).single());
+    }
+
+    private Partial preparePartial(Fixture order, String client, int quantity, int normal, int defective, String mode) throws Exception {
+        var initial = call("POST", order.returnsPath(), returnRequest(client, "LINE-1", quantity),
+                order.token(), client, 201);
+        long id = Long.parseLong(initial.path("returnId").asString());
+        var reference = jdbc.sql("SELECT return_reference FROM order_return WHERE id=:id").param("id", id).query(String.class).single();
+        var original = RETURN_RESULTS.get(reference);
+        var erpId = STUB_JSON.readTree(original).path("returnId").asString();
+        RETURN_RESULTS.put(reference, original.replace("\"status\":\"REQUESTED\"", "\"status\":\"INSPECTED\"")
+                .replace("\"normalQuantity\":0,\"defectiveQuantity\":0",
+                        "\"normalQuantity\":" + normal + ",\"defectiveQuantity\":" + defective));
+        if (mode != null) {
+            PARTIAL_MODES.put(erpId, mode);
+        }
+        var path = order.returnsPath() + "/" + id;
+        assertEquals("PENDING", get(order, path, 200).path("refundIntegrationStatus").asString());
+        return new Partial(path, "shop-return-refund-" + id, erpId);
+    }
+
+    private record Partial(String path, String key, String erpId) {
     }
 
     private String queryReturnReference(Fixture order) {
@@ -755,6 +829,10 @@ class ShopPaymentIntegrationTests {
         String base = "/api/v1/returns";
         String path = exchange.getRequestURI().getPath();
         String scope = exchange.getRequestHeaders().getFirst("Authorization");
+        if (path.endsWith("/refund-confirmations") && "POST".equals(exchange.getRequestMethod())) {
+            confirmPartial(exchange, path.substring(base.length() + 1).split("/", 2)[0], scope);
+            return;
+        }
         if ("GET".equals(exchange.getRequestMethod()) && "Bearer returns:read".equals(scope)) {
             if (path.equals(base)) {
                 String ref = param(exchange.getRequestURI().getRawQuery(), "externalReturnId");
@@ -800,6 +878,30 @@ class ShopPaymentIntegrationTests {
         RETURN_RESULTS.putIfAbsent(ref, result);
         boolean lost = "LOST".equals(mode) && attempts == 1;
         reply(exchange, lost ? 503 : 201, lost ? "{}" : RETURN_RESULTS.get(ref));
+    }
+
+    // 처리한 뒤 응답이 사라지는 ERP 환불을 재현한다.
+    private static void confirmPartial(HttpExchange exchange, String id, String scope) throws IOException {
+        var body = STUB_JSON.readTree(exchange.getRequestBody());
+        if (!"Bearer returns:write".equals(scope) || !body.path("externalRefundId").asString()
+                .equals(exchange.getRequestHeaders().getFirst("Idempotency-Key"))) {
+            reply(exchange, 403, "{}");
+            return;
+        }
+        int attempt = PARTIAL_WRITES.computeIfAbsent(id, ignored -> new AtomicInteger()).incrementAndGet();
+        var mode = PARTIAL_MODES.get(id);
+        if ("UNAVAILABLE".equals(mode)) {
+            reply(exchange, 503, "{}");
+            return;
+        }
+        String result = """
+                {"refundId":"RF-%s","returnId":"%s","externalRefundId":"%s","completedAt":"%s","items":%s}
+                """.formatted(id, id, body.path("externalRefundId").asString(), body.path("completedAt").asString(), body.path("items"));
+        REFUND_RESULTS.put(id, "{\"items\":[" + result + "],\"hasNext\":false}");
+        RETURN_RESULTS.replaceAll((ref, current) -> current.contains("\"returnId\":\"" + id + "\"")
+                ? current.replace("\"status\":\"INSPECTED\"", "\"status\":\"REFUNDED\"") : current);
+        boolean lost = "LOST".equals(mode) && attempt == 1;
+        reply(exchange, lost ? 503 : 201, lost ? "{}" : result);
     }
 
     private static String param(String query, String key) {
