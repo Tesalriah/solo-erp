@@ -54,6 +54,11 @@ class ShopPaymentIntegrationTests {
     private static final Map<String, String> RELEASE_MODE = new ConcurrentHashMap<>();
     private static final Map<String, String> RELEASE_KEYS = new ConcurrentHashMap<>();
     private static final Map<String, AtomicInteger> RELEASE_CALLS = new ConcurrentHashMap<>();
+    private static final Map<String, String> RETURN_RESULTS = new ConcurrentHashMap<>();
+    private static final Map<String, AtomicInteger> RETURN_WRITES = new ConcurrentHashMap<>();
+    private static final Map<String, String> RETURN_MODES = new ConcurrentHashMap<>();
+    private static final Map<String, String> REFUND_RESULTS = new ConcurrentHashMap<>();
+    private static final AtomicInteger RETURN_IDS = new AtomicInteger();
     private static final HttpServer ERP = startErp();
 
     @Container
@@ -431,6 +436,97 @@ class ShopPaymentIntegrationTests {
         assertEquals("CANCEL_PENDING", storedState(order));
     }
 
+    // 주문 소유권과 7일 기한을 확인하며 중복 요청은 같은 ERP 반품으로 대조한다.
+    @Test
+    void validatesCustomerReturnWindowAndIdempotency() throws Exception {
+        var pending = order("return-unshipped", 600);
+        var shipped = order("return-main", 600);
+        pay(shipped, "FIRST", "pay", 201);
+        markShipped(shipped);
+        String request = returnRequest("CUSTOMER-RETURN", "LINE-1", 1);
+        call("POST", shipped.returnsPath(), request, null, "main", 401);
+        call("POST", shipped.returnsPath(), request, pending.token(), "main", 404);
+        assertEquals("STATE_CONFLICT", call("POST", pending.returnsPath(), request, pending.token(), "main", 409)
+                .path("code").asString());
+        assertEquals("QUANTITY_LIMIT_EXCEEDED", call("POST", shipped.returnsPath(),
+                returnRequest("INVALID_QTY", "LINE-1", 3), shipped.token(), "qty", 409).path("code").asString());
+        var initial = call("POST", shipped.returnsPath(), request, shipped.token(), "main", 201);
+        assertEquals("REQUESTED", initial.path("status").asString());
+        assertEquals(1, initial.path("items").get(0).path("requestedQuantity").asInt());
+        assertEquals(initial, call("POST", shipped.returnsPath(), request, shipped.token(), "same-alias", 201));
+        assertEquals("IDEMPOTENCY_CONFLICT", call("POST", shipped.returnsPath(),
+                returnRequest("CUSTOMER-RETURN", "LINE-1", 2), shipped.token(), "main", 409).path("code").asString());
+        String path = shipped.returnsPath() + "/" + initial.path("returnId").asString();
+        call("GET", path, null, pending.token(), null, 404);
+        jdbc.sql("UPDATE orders SET shipped_at=UTC_TIMESTAMP(6)-INTERVAL 8 DAY WHERE id=:id").param("id", shipped.id()).update();
+        assertEquals(initial, call("POST", shipped.returnsPath(), request, shipped.token(), "main", 201));
+        assertEquals("RETURN_WINDOW_EXPIRED", call("POST", shipped.returnsPath(),
+                returnRequest("EXPIRED", "LINE-1", 1), shipped.token(), "expired", 409).path("code").asString());
+        assertEquals(1, RETURN_WRITES.get(shipped.transaction()).get());
+    }
+
+    // ERP 쓰기 응답 유실 시 동일 반품을 찾고, 검수·완료 환불을 읽어도 이전 결과로 되돌리지 않는다.
+    @Test
+    void recoversReturnAndAppliesInspectionAndRefundOnce() throws Exception {
+        var order = order("return-lost", 600);
+        pay(order, "FIRST", "pay", 201);
+        markShipped(order);
+        RETURN_MODES.put(order.transaction(), "LOST");
+        String request = returnRequest("RETURN-LOST", "LINE-1", 2);
+        call("POST", order.returnsPath(), request, order.token(), "lost-key", 503);
+        var initial = call("POST", order.returnsPath(), request, order.token(), "lost-key", 201);
+        assertEquals(1, RETURN_WRITES.get(order.transaction()).get());
+        String reference = queryReturnReference(order);
+        var original = RETURN_RESULTS.get(reference);
+        var pending = original.replace("\"status\":\"REQUESTED\"", "\"status\":\"REFUND_PENDING\"")
+                .replace("\"normalQuantity\":0,\"defectiveQuantity\":0", "\"normalQuantity\":1,\"defectiveQuantity\":1");
+        RETURN_RESULTS.put(reference, pending);
+        var refreshed = get(order, order.returnsPath() + "?clientReturnId=RETURN-LOST", 200).path("items").get(0);
+        assertEquals("REFUND_PENDING", refreshed.path("status").asString());
+        assertEquals("PENDING", refreshed.path("refundStatus").asString());
+        assertEquals(1, refreshed.path("items").get(0).path("defectiveQuantity").asInt());
+        String erpId = STUB_JSON.readTree(original).path("returnId").asString();
+        REFUND_RESULTS.put(erpId, """
+                {"items":[{"refundId":"RF-1","returnId":"%s","items":[{"externalItemId":"LINE-1","amount":"6000"}]}],"hasNext":false}
+                """.formatted(erpId));
+        RETURN_RESULTS.put(reference, pending.replace("REFUND_PENDING", "REFUNDED"));
+        var path = order.returnsPath() + "/" + initial.path("returnId").asString();
+        var refunded = get(order, path, 200);
+        assertEquals("REFUNDED", refunded.path("status").asString());
+        assertEquals("6000", refunded.path("refundedAmount").asString());
+        assertEquals("SUCCEEDED", refunded.path("refundStatus").asString());
+        RETURN_RESULTS.put(reference, original);
+        assertEquals(refunded, get(order, path, 200));
+        assertEquals(refunded, get(order, order.returnsPath(), 200).path("items").get(0));
+    }
+
+    // ERP의 수량 한도 거절은 같은 요청에 재사용하며 새 ERP 반품을 발행하지 않는다.
+    @Test
+    void keepsErpQuantityRejectionForSameRequest() throws Exception {
+        var order = order("return-cap", 600);
+        pay(order, "FIRST", "pay", 201);
+        markShipped(order);
+        RETURN_MODES.put(order.transaction(), "LIMIT");
+        String request = returnRequest("LIMITED", "LINE-1", 1);
+        for (int attempt = 0; attempt < 2; attempt++) {
+            assertEquals("QUANTITY_LIMIT_EXCEEDED", call("POST", order.returnsPath(), request, order.token(), "limit", 409)
+                    .path("code").asString());
+        }
+        assertEquals(1, RETURN_WRITES.get(order.transaction()).get());
+        assertEquals("REJECTED", get(order, order.returnsPath(), 200).path("items").get(0).path("status").asString());
+    }
+
+    private String queryReturnReference(Fixture order) {
+        return jdbc.sql("SELECT return_reference FROM order_return WHERE order_id=:id")
+                .param("id", order.id()).query(String.class).single();
+    }
+
+    private static String returnRequest(String id, String item, int quantity) {
+        return """
+                {"clientReturnId":"%s","items":[{"externalItemId":"%s","quantity":%d}]}
+                """.formatted(id, item, quantity);
+    }
+
     private String storedState(Fixture order) {
         return jdbc.sql("SELECT status FROM orders WHERE id=:id").param("id", order.id()).query(String.class).single();
     }
@@ -552,6 +648,7 @@ class ShopPaymentIntegrationTests {
                         """.formatted(scope, scope));
             });
             server.createContext("/api/v1/sales", ShopPaymentIntegrationTests::sales);
+            server.createContext("/api/v1/returns", ShopPaymentIntegrationTests::returns);
             server.createContext("/api/v1/inventory-reservations/", ShopPaymentIntegrationTests::reservation);
             server.start();
             return server;
@@ -653,6 +750,58 @@ class ShopPaymentIntegrationTests {
         }
     }
 
+    // ERP 반품 조회 응답과 완료 환불 페이지를 독립적으로 구성한다.
+    private static void returns(HttpExchange exchange) throws IOException {
+        String base = "/api/v1/returns";
+        String path = exchange.getRequestURI().getPath();
+        String scope = exchange.getRequestHeaders().getFirst("Authorization");
+        if ("GET".equals(exchange.getRequestMethod()) && "Bearer returns:read".equals(scope)) {
+            if (path.equals(base)) {
+                String ref = param(exchange.getRequestURI().getRawQuery(), "externalReturnId");
+                reply(exchange, 200, "{\"items\":[" + RETURN_RESULTS.getOrDefault(ref, "") + "],\"hasNext\":false}");
+                return;
+            }
+            String reference = path.substring(base.length() + 1);
+            if (reference.endsWith("/refund-confirmations")) {
+                String id = reference.split("/", 2)[0];
+                reply(exchange, 200, REFUND_RESULTS.getOrDefault(id, "{\"items\":[],\"hasNext\":false}"));
+                return;
+            }
+            for (var result : RETURN_RESULTS.values()) {
+                if (reference.equals(STUB_JSON.readTree(result).path("returnId").asString())) {
+                    reply(exchange, 200, result);
+                    return;
+                }
+            }
+            reply(exchange, 404, "{}");
+            return;
+        }
+        var body = STUB_JSON.readTree(exchange.getRequestBody());
+        var ref = body.path("externalReturnId").asString();
+        var tx = body.path("externalTransactionId").asString();
+        if (!"Bearer returns:write".equals(scope) || !ref.equals(exchange.getRequestHeaders().getFirst("Idempotency-Key"))) {
+            reply(exchange, 403, "{}");
+            return;
+        }
+        int attempts = RETURN_WRITES.computeIfAbsent(tx, ignored -> new AtomicInteger()).incrementAndGet();
+        String mode = RETURN_MODES.get(tx);
+        if ("LIMIT".equals(mode)) {
+            reply(exchange, 409, "{\"code\":\"QUANTITY_LIMIT_EXCEEDED\"}");
+            return;
+        }
+        var items = STUB_JSON.createArrayNode();
+        body.path("items").forEach(item -> items.add(STUB_JSON.createObjectNode()
+                .put("externalItemId", item.path("externalItemId").asString()).put("requestedQuantity", item.path("quantity").asInt())
+                .put("normalQuantity", 0).put("defectiveQuantity", 0)));
+        String result = """
+                {"returnId":"RET-%d","externalReturnId":"%s","externalTransactionId":"%s","sourceSystem":"SHOP",
+                 "locationId":"PAY-WH","status":"REQUESTED","requestedAt":"%s","items":%s}
+                """.formatted(RETURN_IDS.incrementAndGet(), ref, tx, body.path("requestedAt").asString(), items);
+        RETURN_RESULTS.putIfAbsent(ref, result);
+        boolean lost = "LOST".equals(mode) && attempts == 1;
+        reply(exchange, lost ? 503 : 201, lost ? "{}" : RETURN_RESULTS.get(ref));
+    }
+
     private static String param(String query, String key) {
         for (String pair : query.split("&")) {
             if (pair.startsWith(key + "=")) {
@@ -677,6 +826,10 @@ class ShopPaymentIntegrationTests {
     private record Fixture(long id, String transaction, String token) {
         String orderPath() {
             return "/api/v1/orders/" + id;
+        }
+
+        String returnsPath() {
+            return orderPath() + "/returns";
         }
 
         String cancellationPath() {
