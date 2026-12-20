@@ -7,6 +7,8 @@ import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.Optional;
 import java.util.stream.Collectors;
 
@@ -20,7 +22,7 @@ import org.springframework.stereotype.Repository;
 public class PosReturnRepository {
     private static final String SELECT = """
             SELECT r.id,r.sales_id,s.store_id,s.external_transaction_id,r.return_reference,r.erp_return_reference,
-                r.erp_location_code,r.status,r.requested_at,r.submission_failure,r.refunded_amount
+                r.erp_location_code,r.status,r.requested_at,r.submission_failure,r.refunded_amount,r.refund_integration_status
             FROM sales_return r JOIN sales s ON s.id=r.sales_id
             """;
     private final JdbcClient jdbc;
@@ -55,8 +57,8 @@ public class PosReturnRepository {
     }
 
     public List<Original> originalItems(long sale) {
-        return jdbc.sql("SELECT id,external_item_id,quantity FROM sales_item WHERE sales_id=:sale")
-                .param("sale", sale).query((row, index) -> new Original(row.getLong(1), row.getString(2), row.getInt(3))).list();
+        return jdbc.sql("SELECT id,external_item_id,quantity,paid_amount FROM sales_item WHERE sales_id=:sale")
+                .param("sale", sale).query((row, index) -> new Original(row.getLong(1), row.getString(2), row.getInt(3), row.getBigDecimal(4))).list();
     }
 
     public long add(long sale, String reference, String location, Instant now) {
@@ -89,7 +91,39 @@ public class PosReturnRepository {
                 """).param("id", id).param("reason", reason).update();
     }
 
-    public void synchronize(long id, Result remote, BigDecimal issued) {
+    public List<Row> dueForRefundCheck() {
+        return jdbc.sql(SELECT + """
+                WHERE r.status IN ('REQUESTED','INSPECTED','REFUND_PENDING') AND r.erp_return_reference IS NOT NULL
+                    AND r.erp_location_code IS NOT NULL AND r.refund_integration_status IS NULL
+                    AND (r.refund_next_check_at IS NULL OR r.refund_next_check_at<=UTC_TIMESTAMP(6))
+                ORDER BY r.refund_next_check_at,r.id LIMIT 20
+                """).query(PosReturnRepository::row).list();
+    }
+
+    // 자동 조회는 DB에 다음 확인 시각을 남겨 재시작 후에도 같은 반품을 처리한다.
+    public boolean claimRefundCheck(long id) {
+        return jdbc.sql("""
+                UPDATE sales_return SET refund_next_check_at=UTC_TIMESTAMP(6)+INTERVAL 30 SECOND
+                WHERE id=:id AND status IN ('REQUESTED','INSPECTED','REFUND_PENDING')
+                    AND refund_integration_status IS NULL
+                    AND (refund_next_check_at IS NULL OR refund_next_check_at<=UTC_TIMESTAMP(6))
+                """).param("id", id).update() == 1;
+    }
+
+    public void refundIntegration(long id, String state) {
+        jdbc.sql("UPDATE sales_return SET refund_integration_status=:state WHERE id=:id")
+                .param("id", id).param("state", state).update();
+    }
+
+    public void finishRefund(long id, BigDecimal total) {
+        jdbc.sql("""
+                UPDATE sales_return SET refund_integration_status='SUCCEEDED',status='REFUNDED',
+                    refunded_amount=GREATEST(refunded_amount,:total)
+                WHERE id=:id AND status IN ('INSPECTED','REFUND_PENDING','REFUNDED')
+                """).param("id", id).param("total", total).update();
+    }
+
+    public void synchronize(long id, Result remote, BigDecimal issued, Map<String, BigDecimal> refundedItems) {
         jdbc.sql("""
                 UPDATE sales_return SET status=:status, erp_return_reference=:reference, inspected_at=:inspected,
                     refunded_amount=:issued, submission_failure=NULL WHERE id=:id
@@ -99,10 +133,13 @@ public class PosReturnRepository {
         for (var line : remote.items()) {
             jdbc.sql("""
                     UPDATE sales_return_item i JOIN sales_item s ON s.id=i.sales_item_id
-                    SET i.normal_quantity=:normal,i.defective_quantity=:defective
+                    SET i.normal_quantity=:normal,i.defective_quantity=:defective,
+                        i.erp_refunded_amount=COALESCE(:refunded,i.erp_refunded_amount)
                     WHERE i.sales_return_id=:id AND s.external_item_id=:item
                     """).param("id", id).param("item", line.externalItemId())
-                    .param("normal", line.normalQuantity()).param("defective", line.defectiveQuantity()).update();
+                    .param("normal", line.normalQuantity()).param("defective", line.defectiveQuantity())
+                    .param("refunded", refundedItems.get(line.externalItemId().toUpperCase(Locale.ROOT)),
+                            java.sql.Types.DECIMAL).update();
         }
     }
 
@@ -118,29 +155,31 @@ public class PosReturnRepository {
                         new PosReturn.Line(row.getString(2), row.getInt(3), row.getInt(4), row.getInt(5))))
                 .list().stream().collect(Collectors.groupingBy(Item::id, Collectors.mapping(Item::line, Collectors.toList())));
         return rows.stream().map(row -> new PosReturn(Long.toString(row.id()), row.reference(), row.status(), row.requestedAt(),
-                lines.getOrDefault(row.id(), List.of()), refundStatus(row.status()), row.returned().toPlainString())).toList();
+                lines.getOrDefault(row.id(), List.of()), refundStatus(row), row.returned().toPlainString(),
+                row.refundIntegration())).toList();
     }
 
-    private static String refundStatus(String state) {
-        return switch (state) {
-            case "REFUNDED" -> "SUCCEEDED";
-            case "REFUND_PENDING" -> "PENDING";
-            default -> null;
-        };
+    private static String refundStatus(Row row) {
+        if ("REFUNDED".equals(row.status())) {
+            return "SUCCEEDED";
+        }
+        return "REFUND_PENDING".equals(row.status()) || "PENDING".equals(row.refundIntegration())
+                || "RETRY_PENDING".equals(row.refundIntegration()) ? "PENDING" : null;
     }
 
     private static Row row(ResultSet row, int index) throws SQLException {
         return new Row(row.getLong("id"), row.getLong("sales_id"), row.getLong("store_id"), row.getString("external_transaction_id"),
                 row.getString("return_reference"), row.getString("erp_return_reference"), row.getString("erp_location_code"),
                 row.getString("status"), row.getObject("requested_at", LocalDateTime.class).toInstant(ZoneOffset.UTC),
-                row.getString("submission_failure"), row.getBigDecimal("refunded_amount"));
+                row.getString("submission_failure"), row.getBigDecimal("refunded_amount"), row.getString("refund_integration_status"));
     }
 
     public record Row(long id, long saleId, long storeId, String transaction, String reference, String erpReference,
-                      String erpLocation, String status, Instant requestedAt, String submissionFailure, BigDecimal returned) {
+                      String erpLocation, String status, Instant requestedAt, String submissionFailure, BigDecimal returned,
+                      String refundIntegration) {
     }
 
-    public record Original(long id, String reference, int quantity) {
+    public record Original(long id, String reference, int quantity, BigDecimal paid) {
     }
 
     private record Item(long id, PosReturn.Line line) {

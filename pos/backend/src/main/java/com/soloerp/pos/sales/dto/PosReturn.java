@@ -14,7 +14,7 @@ import tools.jackson.databind.JsonNode;
 
 /** 세션 매장의 반품 접수와 ERP에서 확인한 검수·환불 결과를 반환한다. */
 public record PosReturn(String returnId, String clientReturnId, String status, Instant requestedAt, List<Line> items,
-                        String refundStatus, String refundedAmount) {
+                        String refundStatus, String refundedAmount, String refundIntegrationStatus) {
     private static final Pattern CODE = Pattern.compile("[A-Za-z0-9_-]{1,64}");
 
     public static String reference(String value) {

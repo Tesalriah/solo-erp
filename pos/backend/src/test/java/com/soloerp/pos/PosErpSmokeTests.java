@@ -159,9 +159,17 @@ class PosErpSmokeTests {
         call(erp, "POST", "/api/v1/admin/returns/" + erpReturn + "/inspections", 200, erpCsrf, "inspect-key", """
                 {"items":[{"externalItemId":"LINE-1","normalQuantity":0,"defectiveQuantity":1}]}
                 """);
+        // 실제 POS 배경 작업이 검수부터 환불 ERP 반영까지 처리할 때까지 기다린다.
+        awaitConfirmedRefund(posDb);
         var inspected = call(pos, "GET", salePath + "/returns/" + returned.path("returnId").asString(),
                 200, null, null, null);
-        assertEquals("INSPECTED", inspected.path("status").asString());
+        assertEquals("REFUNDED", inspected.path("status").asString());
+        assertEquals("SUCCEEDED", inspected.path("refundIntegrationStatus").asString());
+        assertEquals("20000", inspected.path("refundedAmount").asString());
+        assertEquals(1, posDb.sql("SELECT COUNT(*) FROM refund WHERE purpose='PARTIAL_RETURN' AND erp_refund_reference IS NOT NULL")
+                .query(Integer.class).single());
+        assertEquals(1, erpDb.sql("SELECT COUNT(*) FROM sales_return_refund WHERE source_system='POS'")
+                .query(Integer.class).single());
         assertEquals(1, inspected.path("items").get(0).path("defectiveQuantity").asInt());
         assertEquals(List.of(13, 0, 1), stock(erpDb, "SMOKE-STORE"));
         assertEquals(List.of(21, 0, 0), stock(erpDb, "SMOKE-OTHER"));
@@ -177,6 +185,18 @@ class PosErpSmokeTests {
         if (shopJar != null && !shopJar.isBlank()) {
             verifyShopCatalog(restartedErp, erpDb, hash, Path.of(shopJar), products.path("items").get(0));
         }
+    }
+
+    private static void awaitConfirmedRefund(JdbcClient posDb) throws InterruptedException {
+        for (int attempt = 0; attempt < 45; attempt++) {
+            var state = posDb.sql("SELECT refund_integration_status FROM sales_return WHERE return_reference='SMOKE-RETURN'")
+                    .query((row, index) -> row.getString(1)).list();
+            if (state.size() == 1 && "SUCCEEDED".equals(state.getFirst())) {
+                return;
+            }
+            Thread.sleep(1000);
+        }
+        throw new AssertionError("POS 부분 환불의 ERP 연동이 완료되지 않았습니다.");
     }
 
     // ERP 판매 확정 경로가 잠시 중단돼도 새 POS 프로세스가 같은 DB의 전송 대기 건을 이어받는다.
