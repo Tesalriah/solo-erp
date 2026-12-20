@@ -3,6 +3,7 @@ package com.soloerp.shop.integration;
 import java.time.Instant;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Optional;
 
 import com.soloerp.shop.order.dto.ShopOrder;
 import com.soloerp.shop.web.ShopApiProblem;
@@ -56,16 +57,23 @@ public class ShopErpSales {
         }
     }
 
-    // 예약이 출고에 소비된 경우에만 같은 채널 거래의 출고 시각을 주문에 반영한다.
+    // 예약이 출고에 소비됐다고 확인한 취소 경합에서는 출고 시각이 반드시 필요하다.
     public Instant shippedAt(String transaction, String reservation, String location) {
+        return findShipment(transaction, reservation, location)
+                .orElseThrow(() -> new Failure("ERP_SHIPMENT_UNVERIFIED", true));
+    }
+
+    // 원거래·예약·장소를 대조하고 확정 대기를 출고가 확인된 응답과 구분한다.
+    public Optional<Instant> findShipment(String transaction, String reservation, String location) {
         try {
             var result = find(transaction);
             if (result == null || !"SHOP".equals(result.sourceSystem()) || !transaction.equals(result.externalTransactionId())
                     || !reservation.equals(result.reservationId()) || !location.equalsIgnoreCase(result.locationId())
-                    || !"SHIPPED".equals(result.status()) || result.shippedAt() == null) {
-                throw new Failure("ERP_SHIPMENT_UNVERIFIED", true);
+                    || result.confirmedAt() == null || !confirmedOrShipped(result)
+                    || (result.shippedAt() != null && result.shippedAt().isBefore(result.confirmedAt()))) {
+                throw new Failure("ERP_SHIPMENT_UNVERIFIED", false);
             }
-            return result.shippedAt();
+            return Optional.ofNullable(result.shippedAt());
         } catch (RestClientResponseException error) {
             int status = error.getStatusCode().value();
             throw new Failure("ERP_HTTP_" + status, status >= 500 || status == 408 || status == 429);

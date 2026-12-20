@@ -163,6 +163,39 @@ public class ShopOrderRepository {
                 .param("order", order).param("owner", owner).update();
     }
 
+    public List<Order> dueForShipmentCheck(int limit) {
+        return jdbc.sql(PROJECTION + """
+                WHERE o.status='CONFIRMED' AND o.shipped_at IS NULL
+                    AND o.erp_reservation_id IS NOT NULL AND o.warehouse_code IS NOT NULL
+                    AND (o.shipment_next_check_at IS NULL OR o.shipment_next_check_at <= UTC_TIMESTAMP(6))
+                ORDER BY o.shipment_next_check_at, o.id LIMIT :limit
+                """).param("limit", limit).query(ShopOrderRepository::order).list();
+    }
+
+    // 상세 조회와 스케줄러가 같은 주문의 ERP 조회를 반복하지 않도록 다음 시각을 원자적으로 선점한다.
+    public boolean claimShipmentCheck(long id) {
+        return jdbc.sql("""
+                UPDATE orders SET shipment_next_check_at=UTC_TIMESTAMP(6) + INTERVAL 30 SECOND
+                WHERE id=:id AND status='CONFIRMED' AND shipped_at IS NULL
+                    AND erp_reservation_id IS NOT NULL AND warehouse_code IS NOT NULL
+                    AND (shipment_next_check_at IS NULL OR shipment_next_check_at <= UTC_TIMESTAMP(6))
+                """).param("id", id).update() == 1;
+    }
+
+    public void recordShipmentCheckStatus(long id, String checkStatus) {
+        jdbc.sql("""
+                UPDATE orders SET integration_status=:checkStatus
+                WHERE id=:id AND status='CONFIRMED' AND shipped_at IS NULL
+                """).param("id", id).param("checkStatus", checkStatus).update();
+    }
+
+    public void recordShipment(long id, Instant shipped) {
+        jdbc.sql("""
+                UPDATE orders SET status='SHIPPED',shipped_at=:shipped,integration_status='SUCCEEDED'
+                WHERE id=:id AND status='CONFIRMED' AND shipped_at IS NULL
+                """).param("id", id).param("shipped", utc(shipped)).update();
+    }
+
     public List<Order> list(long member, String client, String state, int page, int size) {
         // 예약 결과가 확인된 주문만 고객 목록에 노출한다. 기존 데이터는 당시 채널 거래 ID로 찾을 수 있다.
         return jdbc.sql(PROJECTION + """

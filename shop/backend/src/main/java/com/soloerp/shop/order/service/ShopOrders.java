@@ -30,15 +30,18 @@ public class ShopOrders {
     private static final BigDecimal MAX_MONEY = new BigDecimal("999999999999999");
     private final ShopCartRepository carts;
     private final ShopOrderRepository orders;
+    private final ShopShipmentRefresh shipments;
     private final ShopErpCatalog catalog;
     private final ShopErpInventory inventory;
     private final ShopErpReservations reservations;
     private final TransactionTemplate transactions;
 
-    ShopOrders(ShopCartRepository carts, ShopOrderRepository orders, ShopErpCatalog catalog, ShopErpInventory inventory,
-               ShopErpReservations reservations, TransactionTemplate transactions) {
+    ShopOrders(ShopCartRepository carts, ShopOrderRepository orders, ShopShipmentRefresh shipments,
+               ShopErpCatalog catalog, ShopErpInventory inventory, ShopErpReservations reservations,
+               TransactionTemplate transactions) {
         this.carts = carts;
         this.orders = orders;
+        this.shipments = shipments;
         this.catalog = catalog;
         this.inventory = inventory;
         this.reservations = reservations;
@@ -146,13 +149,23 @@ public class ShopOrders {
 
     public ShopOrder get(long member, String orderId) {
         try {
-            return view(orders.requireVisible(member, Long.parseLong(orderId)));
+            long id = Long.parseLong(orderId);
+            var order = orders.requireVisible(member, id);
+            if ("CONFIRMED".equals(order.status())) {
+                shipments.refreshVisible(order);
+                order = orders.requireVisible(member, id);
+            }
+            return view(order);
         } catch (NumberFormatException invalid) {
             throw ShopApiProblem.ORDER_NOT_FOUND.exception();
         }
     }
 
     public ShopOrder.Page list(long member, String clientOrderId, String state, int page, int size) {
+        if (clientOrderId != null) {
+            // 주문 ID로 좁힌 요청은 상태 필터를 적용하기 전에 해당 주문의 출고를 갱신한다.
+            orders.list(member, clientOrderId, null, 0, 1).forEach(shipments::refreshVisible);
+        }
         var fetched = orders.list(member, clientOrderId, state, page, size);
         boolean more = fetched.size() > size;
         var visible = more ? fetched.subList(0, size) : fetched;
