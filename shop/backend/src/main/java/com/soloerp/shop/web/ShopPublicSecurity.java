@@ -37,9 +37,10 @@ class ShopPublicSecurity {
                         .requestMatchers(HttpMethod.POST, "/api/v1/orders").authenticated()
                         .requestMatchers(HttpMethod.GET, "/api/v1/orders", "/api/v1/orders/{id}").authenticated()
                         .requestMatchers(HttpMethod.POST, "/api/v1/orders/{orderId}/payments",
-                                "/api/v1/orders/{orderId}/cancellations").authenticated()
+                                "/api/v1/orders/{orderId}/cancellations", "/api/v1/orders/{orderId}/returns").authenticated()
                         .requestMatchers(HttpMethod.GET, "/api/v1/orders/{orderId}/payments",
-                                "/api/v1/orders/{orderId}/payments/{paymentId}").authenticated()
+                                "/api/v1/orders/{orderId}/payments/{paymentId}", "/api/v1/orders/{orderId}/returns",
+                                "/api/v1/orders/{orderId}/returns/{returnId}").authenticated()
                         .anyRequest().denyAll())
                 .build();
     }
