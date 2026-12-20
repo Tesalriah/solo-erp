@@ -66,6 +66,9 @@ class PosSessionIntegrationTests {
     private static volatile boolean loseReleaseResponse;
     private static final AtomicInteger RETURN_POSTS = new AtomicInteger();
     private static final ConcurrentHashMap<String, tools.jackson.databind.JsonNode> ERP_RETURNS = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, String> ERP_REFUNDS = new ConcurrentHashMap<>();
+    private static final AtomicInteger REFUND_POSTS = new AtomicInteger();
+    private static volatile boolean loseRefundResponse;
     private static volatile String returnPhase;
     private static volatile String confirmationAt;
     private static volatile boolean loseReturnResponse;
@@ -173,6 +176,9 @@ class PosSessionIntegrationTests {
         loseReleaseResponse = false;
         RETURN_POSTS.set(0);
         ERP_RETURNS.clear();
+        ERP_REFUNDS.clear();
+        REFUND_POSTS.set(0);
+        loseRefundResponse = false;
         returnPhase = "REQUESTED";
         confirmationAt = "2026-12-01T08:00:00Z";
         loseReturnResponse = false;
@@ -186,6 +192,15 @@ class PosSessionIntegrationTests {
     // 새 판매만 제거해 각 테스트가 같은 기준 판매 데이터로 시작하게 한다.
     @AfterEach
     void cleanCreatedSales() {
+        jdbc.sql("""
+                DELETE i FROM refund_item i JOIN refund r ON r.id=i.refund_id
+                JOIN payment p ON p.id=r.payment_id JOIN sales s ON s.id=p.sales_id
+                WHERE s.external_transaction_id LIKE 'CREATE-%'
+                """).update();
+        jdbc.sql("""
+                DELETE r FROM refund r JOIN payment p ON p.id=r.payment_id JOIN sales s ON s.id=p.sales_id
+                WHERE s.external_transaction_id LIKE 'CREATE-%'
+                """).update();
         jdbc.sql("""
                 DELETE k FROM sale_return_request_key k JOIN sales_return r ON r.id=k.return_id JOIN sales s ON s.id=r.sales_id
                 WHERE s.external_transaction_id LIKE 'CREATE-%'
@@ -738,10 +753,58 @@ class PosSessionIntegrationTests {
         assertEquals("INSPECTED", json.readTree(send("GET", checkout.path() + "/returns?clientReturnId=RETURN-ONE", null, null)
                 .body()).path("items").get(0).path("status").asString());
 
-        returnPhase = "REFUNDED";
+        dispatch.send("pos-return-refund-" + returnRecord.path("returnId").asString());
         var refunded = json.readTree(send("GET", path, null, null).body());
         assertEquals("SUCCEEDED", refunded.path("refundStatus").asString());
         assertEquals("20000", refunded.path("refundedAmount").asString());
+        assertEquals("SUCCEEDED", refunded.path("refundIntegrationStatus").asString());
+        assertEquals(1, REFUND_POSTS.get());
+    }
+
+    // 첫 환불 응답을 잃어도 같은 ERP 완료 건을 찾고, 원 단위 나머지는 누적 수량으로 정산한다.
+    @Test
+    void posPartialRefundRecoversResponseAndSettlesRoundingRemainder() throws Exception {
+        var checkout = beginPayment("CREATE-ROUND-PARTIAL");
+        jdbc.sql("""
+                UPDATE sales_item i JOIN sales s ON s.id=i.sales_id SET i.quantity=3,i.paid_amount=10000
+                WHERE s.external_transaction_id='CREATE-ROUND-PARTIAL'
+                """).update();
+        confirmationAt = java.time.Instant.now().minusSeconds(1).toString();
+        assertEquals(201, pay(checkout, "pay-round", "PAY-ROUND").statusCode());
+
+        var first = requestReturn(checkout, "refund-1", returnBody("ROUND-ONE", 1));
+        assertEquals(201, first.statusCode(), first.body());
+        String firstId = json.readTree(first.body()).path("returnId").asString();
+        String firstKey = "pos-return-refund-" + firstId;
+        returnPhase = "INSPECTED";
+        assertEquals("PENDING", json.readTree(send("GET", checkout.path() + "/returns/" + firstId, null, null).body())
+                .path("refundIntegrationStatus").asString());
+        loseRefundResponse = true;
+        dispatch.send(firstKey);
+        assertEquals("RETRY_PENDING", jdbc.sql("SELECT status FROM integration_outbox WHERE event_id=:key")
+                .param("key", firstKey).query(String.class).single());
+        due("CREATE-ROUND-PARTIAL");
+        dispatch.send(firstKey);
+        assertEquals(1, REFUND_POSTS.get());
+        assertEquals("3333", json.readTree(send("GET", checkout.path() + "/returns/" + firstId, null, null).body())
+                .path("refundedAmount").asString());
+
+        returnPhase = "REQUESTED";
+        loseRefundResponse = false;
+        var second = requestReturn(checkout, "refund-2", returnBody("ROUND-TWO", 2));
+        assertEquals(201, second.statusCode(), second.body());
+        String secondId = json.readTree(second.body()).path("returnId").asString();
+        returnPhase = "INSPECTED";
+        send("GET", checkout.path() + "/returns/" + secondId, null, null);
+        dispatch.send("pos-return-refund-" + secondId);
+        var done = json.readTree(send("GET", checkout.path() + "/returns/" + secondId, null, null).body());
+        assertEquals("6667", done.path("refundedAmount").asString());
+        assertEquals("SUCCEEDED", done.path("refundIntegrationStatus").asString());
+        assertEquals("10000/2", jdbc.sql("""
+                SELECT SUM(r.amount),COUNT(r.erp_refund_reference) FROM refund r
+                JOIN payment p ON p.id=r.payment_id JOIN sales s ON s.id=p.sales_id
+                WHERE s.external_transaction_id='CREATE-ROUND-PARTIAL'
+                """).query((row, index) -> row.getInt(1) + "/" + row.getInt(2)).single());
     }
 
     // 응답 유실 뒤 새 ERP 반품을 만들지 않고 업무 ID로 복구하며 최초 POS 접수 시각을 유지한다.
@@ -1021,6 +1084,11 @@ class PosSessionIntegrationTests {
 
     private static void erpReturn(HttpExchange request) throws IOException {
         var bearer = request.getRequestHeaders().getFirst("Authorization");
+        var path = request.getRequestURI().getPath();
+        if (path.endsWith("/refund-confirmations")) {
+            erpRefund(request, bearer, path.split("/")[4]);
+            return;
+        }
         if ("POST".equals(request.getRequestMethod())) {
             RETURN_POSTS.incrementAndGet();
             var key = request.getRequestHeaders().getFirst("Idempotency-Key");
@@ -1038,11 +1106,6 @@ class PosSessionIntegrationTests {
             respond(request, 403, "{}");
             return;
         }
-        var path = request.getRequestURI().getPath();
-        if (path.endsWith("/refund-confirmations")) {
-            respond(request, 200, "{\"items\":[{\"items\":[{\"amount\":\"20000\"}]}],\"hasNext\":false}");
-            return;
-        }
         if ("/api/v1/returns".equals(path)) {
             var filter = request.getRequestURI().getQuery().split("&")[0].substring("externalReturnId=".length());
             var body = ERP_RETURNS.get(filter);
@@ -1054,17 +1117,42 @@ class PosSessionIntegrationTests {
         respond(request, body == null ? 404 : 200, body == null ? "{}" : integratedReturn(body));
     }
 
+    // ERP 완료 저장 이후 응답을 잃은 경우 같은 환불의 GET만 성공하도록 재현한다.
+    private static void erpRefund(HttpExchange request, String bearer, String id) throws IOException {
+        if ("GET".equals(request.getRequestMethod()) && "Bearer pos-return-read".equals(bearer)) {
+            respond(request, 200, "{\"items\":[" + ERP_REFUNDS.getOrDefault(id, "") + "],\"hasNext\":false}");
+            return;
+        }
+        if (!"POST".equals(request.getRequestMethod()) || !"Bearer pos-return-write".equals(bearer)) {
+            respond(request, 403, "{}");
+            return;
+        }
+        var body = new tools.jackson.databind.json.JsonMapper().readTree(request.getRequestBody());
+        String key = body.path("externalRefundId").asString();
+        if (!key.equals(request.getRequestHeaders().getFirst("Idempotency-Key"))) {
+            respond(request, 403, "{}");
+            return;
+        }
+        REFUND_POSTS.incrementAndGet();
+        String result = """
+                {"refundId":"RF-%s","returnId":"%s","externalRefundId":"%s","completedAt":"%s","items":%s}
+                """.formatted(id, id, key, body.path("completedAt").asString(), body.path("items"));
+        ERP_REFUNDS.put(id, result);
+        respond(request, loseRefundResponse ? 503 : 201, loseRefundResponse ? "{}" : result);
+    }
+
     private static String integratedReturn(tools.jackson.databind.JsonNode body) {
         var reference = body.path("externalReturnId").asString();
         var line = body.path("items").get(0);
         var quantity = line.path("quantity").asInt();
+        String phase = ERP_REFUNDS.containsKey("RET-" + reference) ? "REFUNDED" : returnPhase;
         return """
                 {"returnId":"RET-%s","externalReturnId":"%s","externalTransactionId":"%s","sourceSystem":"POS",
                 "locationId":"STORE-SEOUL","status":"%s","requestedAt":"%s",
                 "items":[{"externalItemId":"%s","requestedQuantity":%d,"normalQuantity":%d,"defectiveQuantity":0}]}
-                """.formatted(reference, reference, body.path("externalTransactionId").asString(), returnPhase,
+                """.formatted(reference, reference, body.path("externalTransactionId").asString(), phase,
                 body.path("requestedAt").asString(), line.path("externalItemId").asString(), quantity,
-                "REQUESTED".equals(returnPhase) ? 0 : quantity);
+                "REQUESTED".equals(phase) ? 0 : quantity);
     }
 
     private static void inventory(HttpExchange request) throws IOException {

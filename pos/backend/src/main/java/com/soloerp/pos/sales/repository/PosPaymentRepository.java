@@ -52,6 +52,11 @@ public class PosPaymentRepository {
                 .orElseThrow(PosApiProblem.PAYMENT_NOT_FOUND::exception);
     }
 
+    public List<Payment> inEffect(long saleId) {
+        return jdbc.sql(FIELDS + "FROM payment p WHERE p.sales_id=:sale AND p.status IN ('PENDING','SUCCEEDED') LIMIT 2")
+                .param("sale", saleId).query(PosPaymentRepository::payment).list();
+    }
+
     public long insert(long saleId, String reference, BigDecimal amount, LocalDateTime now) {
         var ids = new GeneratedKeyHolder();
         jdbc.sql("""

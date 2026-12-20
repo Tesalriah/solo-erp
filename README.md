@@ -78,6 +78,8 @@ npm --prefix pos/frontend run dev -- --port 3001
 
 ERP 프론트엔드를 IDE 개발 모드에서 실행할 때는 `npm --prefix erp/frontend run dev`를 사용합니다. 인증 요청은 같은 프론트엔드 주소를 통해 기본 백엔드 `http://127.0.0.1:8080`으로 전달됩니다. ERP 백엔드를 다른 위치에서 실행하면 프론트엔드 프로세스의 `ERP_BACKEND_URL`을 설정합니다.
 
+POS 부분 반품은 원판매 매장에서 `POST /api/v1/sales/{saleId}/returns`로 접수합니다. ERP POS 서비스 계정에 `returns:read`와 `returns:write`를 부여하면 검수 후 POS가 모의 환불을 기록하고 ERP에 완료를 전송합니다. 반품 조회의 `refundIntegrationStatus`에서 ERP 반영 상태를 확인합니다.
+
 ## 로컬 ERP 최초 관리자 준비
 
 사원과 계정을 등록하려면 개발용 ERP MySQL에 본사 관리자가 필요합니다. 개발 DB 연결과 기존 DB 비밀번호 설정을 확인한 뒤, IntelliJ 실행 구성의 **Active profiles**에 `local-employee-bootstrap`을 한 번 추가합니다. 기존 비밀 설정에 필요한 `secret` 프로필은 함께 유지합니다.

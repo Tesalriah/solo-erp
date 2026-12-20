@@ -2,6 +2,7 @@ package com.soloerp.pos.sales.service;
 
 import java.math.BigDecimal;
 import java.time.Instant;
+import java.time.Duration;
 import java.time.temporal.ChronoUnit;
 import java.util.Comparator;
 import java.util.List;
@@ -32,14 +33,16 @@ public class PosReturns {
     private final PosSaleRepository repository;
     private final PosSales sales;
     private final ErpReturnClient erp;
+    private final PosPartialRefunds partialRefunds;
     private final TransactionTemplate tx;
 
     PosReturns(PosReturnRepository returns, PosSaleRepository repository, PosSales sales, ErpReturnClient erp,
-               TransactionTemplate tx) {
+               PosPartialRefunds partialRefunds, TransactionTemplate tx) {
         this.returns = returns;
         this.repository = repository;
         this.sales = sales;
         this.erp = erp;
+        this.partialRefunds = partialRefunds;
         this.tx = tx;
     }
 
@@ -127,6 +130,10 @@ public class PosReturns {
 
     private PosReturn refresh(StoreScope store, Row row) {
         requireLocation(store, row.erpLocation());
+        return refresh(row);
+    }
+
+    private PosReturn refresh(Row row) {
         if (row.submissionFailure() != null) {
             return view(row);
         }
@@ -134,6 +141,23 @@ public class PosReturns {
             return erp.find(row.reference()).map(result -> synchronize(row, result)).orElseGet(() -> view(row));
         }
         return synchronize(row, erp.detail(row.erpReference()));
+    }
+
+    // 매장 직원의 상세 조회가 없어도 ERP가 확정한 검수 결과를 확인한다.
+    public void refreshDueRefunds() {
+        long start = System.nanoTime();
+        for (var row : returns.dueForRefundCheck()) {
+            if (System.nanoTime() - start >= Duration.ofSeconds(2).toNanos()) {
+                return;
+            }
+            if (returns.claimRefundCheck(row.id())) {
+                try {
+                    refresh(row);
+                } catch (PosApiException unavailable) {
+                    return;
+                }
+            }
+        }
     }
 
     private PosReturn synchronize(Row row, Result remote) {
@@ -152,17 +176,25 @@ public class PosReturns {
                 throw PosApiProblem.ERP_UNAVAILABLE.exception();
             }
         }
-        var amount = ("REFUND_PENDING".equals(remote.status()) || "REFUNDED".equals(remote.status()))
-                ? erp.refundedAmount(remote.returnId()) : BigDecimal.ZERO;
+        var refundedItems = erp.refundedItems(remote);
+        var amount = refundedItems.values().stream().reduce(BigDecimal.ZERO, BigDecimal::add);
         if (amount.signum() < 0 || amount.scale() != 0 || amount.precision() > 15) {
             throw PosApiProblem.ERP_UNAVAILABLE.exception();
         }
         return Objects.requireNonNull(tx.execute(status -> {
+            repository.lockForWrite(row.storeId(), row.saleId());
             var latest = find(row.storeId(), row.saleId(), row.id(), true);
             // 늦게 도착한 조회 결과가 이미 반영된 검수나 환불을 되돌리지 않게 한다.
-            if (latest.erpReference() == null || (stage(remote.status()) >= stage(latest.status())
-                    && amount.compareTo(latest.returned()) >= 0)) {
-                returns.synchronize(row.id(), remote, amount);
+            if (latest.erpReference() != null && !latest.erpReference().equals(remote.returnId())) {
+                throw PosApiProblem.ERP_UNAVAILABLE.exception();
+            }
+            int oldStage = stage(latest.status());
+            int newStage = stage(remote.status());
+            if (latest.erpReference() == null || (amount.compareTo(latest.returned()) >= 0
+                    && (newStage > oldStage || (newStage == oldStage && remote.status().equals(latest.status()))))) {
+                returns.synchronize(row.id(), remote, amount, refundedItems);
+                latest = find(row.storeId(), row.saleId(), row.id(), false);
+                partialRefunds.stage(latest);
                 latest = find(row.storeId(), row.saleId(), row.id(), false);
             }
             return view(latest);
