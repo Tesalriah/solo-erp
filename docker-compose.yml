@@ -79,6 +79,8 @@ services:
   pos-frontend:
     build:
       context: ./pos/frontend
+    environment:
+      POS_BACKEND_URL: http://pos-backend:8080
     ports:
       - "127.0.0.1:3001:3000"
     depends_on:
