@@ -15,9 +15,14 @@ async function forward(request: NextRequest, context: Context) {
   const stockLookup = request.method === "GET" && collection === "inventories"
     && parts.length === 2 && /^[A-Za-z0-9_-]{1,64}$/.test(sku);
   const reply = new Headers({ "Cache-Control": "no-store" });
-  const salePath = collection === "sales" && /^[1-9][0-9]{0,18}$/.test(sku ?? "")
-    && ((request.method === "GET" && (parts.length === 2 || (parts.length === 3 && parts[2] === "receipt")))
-      || (request.method === "POST" && parts.length === 3 && ["payments", "cancellations"].includes(parts[2])));
+  const [,, action, detail] = parts;
+  const id = /^[1-9][0-9]{0,18}$/;
+  const salePath = collection === "sales" && id.test(sku ?? "") && (
+    (request.method === "GET" && (parts.length === 2
+      || (parts.length === 3 && ["receipt", "payments", "returns"].includes(action))
+      || (parts.length === 4 && action === "returns" && id.test(detail))))
+    || (request.method === "POST" && parts.length === 3 && ["payments", "cancellations", "returns"].includes(action))
+  );
   if (!routes.has(request.method + " " + path) && !stockLookup && !salePath) {
     return new Response(null, { status: 404, headers: reply });
   }
@@ -38,9 +43,14 @@ async function forward(request: NextRequest, context: Context) {
         if (value !== null) url.searchParams.set(name, value);
       }
     }
-    if (path === "sales" && request.method === "GET") {
-      const clientSaleId = request.nextUrl.searchParams.get("clientSaleId");
-      if (clientSaleId) url.searchParams.set("clientSaleId", clientSaleId);
+    const filters = path === "sales" ? ["clientSaleId", "status", "page", "size"]
+      : action === "returns" ? ["page", "size", "clientReturnId"]
+      : action === "payments" ? ["page", "size", "clientPaymentId"] : [];
+    if (request.method === "GET") {
+      for (const name of filters) {
+        const value = request.nextUrl.searchParams.get(name);
+        if (value !== null) url.searchParams.set(name, value);
+      }
     }
     const response = await fetch(url, {
       method: request.method,
