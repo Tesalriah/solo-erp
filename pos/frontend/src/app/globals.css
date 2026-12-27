@@ -1,11 +1,22 @@
 @import "tailwindcss";
 
 @theme {
-  --color-canvas: #f8f9fb;
-  --color-ink: #172634;
-  --color-muted: #445363;
-  --color-brand: #146354;
-  --color-brand-soft: #deefe9;
-  --color-outline: #d7dfe8;
+  --color-canvas: #f8fafd;
+  --color-ink: #17243a;
+  --color-muted: #526079;
+  --color-brand: #274ca2;
+  --color-navy: #20354f;
+  --color-brand-soft: #e7eef7;
+  --color-outline: #d8e0eb;
   --font-sans: system-ui, "Malgun Gothic", sans-serif;
+}
+
+@layer components {
+  .pos-input {
+    @apply min-h-9 rounded-md border border-outline bg-white px-3 text-sm outline-offset-2 focus-visible:outline-2 focus-visible:outline-brand;
+  }
+
+  .pos-button {
+    @apply min-h-9 cursor-pointer rounded-md bg-brand px-4 text-sm font-semibold text-white hover:bg-navy focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand disabled:cursor-default disabled:opacity-50;
+  }
 }

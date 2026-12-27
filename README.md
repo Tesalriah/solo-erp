@@ -20,6 +20,12 @@ docker compose ps
 
 기본 Compose에서는 MySQL 포트를 호스트에 게시하지 않습니다. 앱이 기동할 때 Flyway가 해당 시스템의 스키마를 적용합니다. 서비스와 데이터 볼륨은 `docker compose stop`으로 중지 후 보존할 수 있습니다.
 
+## POS 직원 로그인과 매장 재고
+
+[매장 POS](http://localhost:3001)에서 POS 직원 계정으로 로그인한 뒤 상품명, SKU 또는 바코드로 검색합니다. 가용재고는 현재 직원의 ERP 매장에 한정됩니다. ERP에 연결할 수 없으면 화면에 재시도 안내가 표시됩니다.
+
+POS가 ERP에서 직원과 재고를 조회하려면 ERP 서비스 계정에 해당 매장과 `pos-staff:read`, `catalog:read`, `inventory:read` 권한을 부여합니다. POS 프론트엔드를 IDE 백엔드와 함께 실행하면 기본적으로 `http://127.0.0.1:8081`에 연결합니다. 다른 주소가 필요하면 프론트엔드 서버의 `POS_BACKEND_URL`을 설정합니다.
+
 ## Shop 고객 로그인 API
 
 Shop 고객 인증을 사용하려면 Docker의 로컬 `.env` 또는 Shop 백엔드의 IDE 실행 환경에 `SHOP_MEMBER_JWT_KEY`를 지정합니다. 암호학적으로 안전하게 생성한 32바이트 이상을 Base64로 인코딩한 전용 키입니다. 같은 환경에서는 재시작 후에도 동일한 키를 사용합니다.
