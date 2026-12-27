@@ -29,10 +29,15 @@ async function forward(request: NextRequest, context: Context) {
   const method = request.method;
   const publicProduct = method === "GET" && root === "products"
     && (parts.length === 1 || (parts.length === 2 && numericId.test(child)));
-  const orderDetail = method === "GET" && root === "orders" && parts.length === 2 && numericId.test(child);
+  const orderRoute = root === "orders" && numericId.test(child ?? "") && (
+    (method === "GET" && (parts.length === 2
+      || (parts.length === 3 && ["payments", "returns"].includes(id))
+      || (parts.length === 4 && id === "returns" && numericId.test(parts[3]))))
+    || (method === "POST" && parts.length === 3 && ["payments", "cancellations", "returns"].includes(id))
+  );
   const cartLine = ["PUT", "DELETE"].includes(method) && root === "cart" && child === "items"
     && parts.length === 3 && skuId.test(id);
-  if (!allowed.has(method + " " + path) && !publicProduct && !orderDetail && !cartLine) {
+  if (!allowed.has(method + " " + path) && !publicProduct && !orderRoute && !cartLine) {
     return new Response(null, { status: 404, headers: noStore });
   }
   if (method !== "GET" && !originMatches(request)) {
@@ -56,7 +61,9 @@ async function forward(request: NextRequest, context: Context) {
   try {
     const url = new URL("/api/v1/" + path, process.env.SHOP_BACKEND_URL ?? "http://127.0.0.1:8082");
     const queryNames = path === "products" ? ["q", "categoryId", "page", "size"]
-      : path === "orders" && method === "GET" ? ["clientOrderId", "page", "size"] : [];
+      : path === "orders" && method === "GET" ? ["clientOrderId", "page", "size"]
+      : id === "payments" && method === "GET" ? ["clientPaymentId", "page", "size"]
+      : id === "returns" && method === "GET" ? ["clientReturnId", "page", "size"] : [];
     for (const name of queryNames) {
       const value = request.nextUrl.searchParams.get(name);
       if (value !== null) url.searchParams.set(name, value);
