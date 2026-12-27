@@ -11,7 +11,6 @@ const won = new Intl.NumberFormat("ko-KR", { style: "currency", currency: "KRW" 
 const quantity = new Intl.NumberFormat("ko-KR");
 
 export function Catalog({ session, onAccessError }: { session: Session; onAccessError: (error: unknown) => void }) {
-  const location = session.locationId;
   const [filter, setFilter] = useState<Filter>("q");
   const [term, setTerm] = useState("");
   const [search, setSearch] = useState<Search>({ filter: "q", term: "", page: 0 });
@@ -66,7 +65,7 @@ export function Catalog({ session, onAccessError }: { session: Session; onAccess
   return (
     <main className="mx-auto max-w-[1140px] px-6 py-7">
       <h1 className="text-[26px] font-bold">매장 판매</h1>
-      <p className="mt-1 text-sm text-muted">상품 가격과 내 매장 가용재고를 확인합니다.</p>
+      <p className="mt-1 text-sm text-muted">상품을 찾아 현재 판매에 추가합니다.</p>
       <form className="my-4 flex flex-wrap items-center gap-2" onSubmit={submit}>
         <select aria-label="검색 기준" className="pos-input" value={filter} onChange={(event) => {
           setFilter(event.target.value === "barcode" ? "barcode" : "q");
@@ -125,22 +124,6 @@ export function Catalog({ session, onAccessError }: { session: Session; onAccess
             </>
           )}
         </section>
-        <aside className="rounded-lg border border-outline bg-white p-4 md:col-start-1 md:row-start-2">
-          <h2 className="mb-3 text-sm font-bold">선택한 SKU</h2>
-          {selected ? (
-            <div aria-live="polite">
-              <p className="font-semibold">{selected.name}</p>
-              <p className="mb-3 break-all text-xs text-muted">{selected.skuId} · {selected.color} / {selected.size}</p>
-              <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-2 border-t border-outline py-3 text-sm">
-                <dt className="text-muted">매장</dt><dd className="break-all text-right">{location}</dd>
-                <dt className="text-muted">가용재고</dt><dd className="text-right">{selected.stock ? quantity.format(selected.stock.availableQuantity) + "개" : "미등록"}</dd>
-                <dt className="text-muted">예약 상태</dt><dd className="text-right">{selected.stock ? (selected.stock.reservationAvailable ? "가능" : "불가") : "확인 불가"}</dd>
-                <dt className="text-muted">단가</dt><dd className="text-right font-semibold">{won.format(BigInt(selected.basePrice))}</dd>
-              </dl>
-              <button className="pos-button w-full" onClick={() => setSearch({ ...search })}>재고 다시 조회</button>
-            </div>
-          ) : <p className="text-sm text-muted">검색 결과에서 상품을 선택하세요.</p>}
-        </aside>
         <SalePanel session={session} selected={selected} onAccessError={onAccessError} onReset={() => setSearch({ ...search })} />
       </div>
     </main>

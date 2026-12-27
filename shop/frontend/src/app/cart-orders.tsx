@@ -1,6 +1,8 @@
 "use client";
 
+import Link from "next/link";
 import { useEffect, useState, type FormEvent } from "react";
+import { ReturnsPanel } from "./returns-panel";
 import { explain, json, shop, ShopError, won, type Cart, type Order, type Page } from "./shop-api";
 
 type SessionError = (error: unknown) => boolean;
@@ -75,8 +77,9 @@ export function CartView({ memberId, onOrder, onAuthError }: {
   const total = cart?.items.reduce((sum, line) => sum + BigInt(line.unitPrice) * BigInt(line.quantity), BigInt(0));
   return (
     <>
-      <h1 className="text-[26px] font-bold">장바구니</h1>
-      <p className="mb-4 mt-1 text-sm text-muted">주문을 만들면 중앙 물류센터에 상품을 예약합니다.</p>
+      <h1 className="text-[26px] font-bold">장바구니 · 결제</h1>
+      <p className="mb-4 mt-1 text-sm text-muted">장바구니 › 결제</p>
+      {cart && <p className="mb-4 w-fit rounded-md border border-outline bg-white px-3 py-2 text-sm">배송 상품 {cart.items.length}종</p>}
       {message && <p className="mb-4 text-sm text-red-800" role="alert">{message}</p>}
       {!cart && <p className="mb-4 text-sm text-muted" role="status">{message ? "장바구니를 불러오지 못했습니다." : "장바구니를 불러오는 중입니다."}
         {message && <button className="shop-link ml-3" onClick={() => setRetry(retry + 1)}>다시 조회</button>}
@@ -104,10 +107,11 @@ export function CartView({ memberId, onOrder, onAuthError }: {
           </ul>
         </section>
         <aside className="shop-panel grid gap-3">
-          <h2 className="text-sm font-bold">주문 요약</h2>
+          <h2 className="border-b border-outline pb-3 text-sm font-bold">결제 요약</h2>
+          <p className="flex justify-between text-sm"><span className="text-muted">모의 결제</span><strong>예약 성공 후 진행</strong></p>
           <p className="flex justify-between border-t border-outline pt-3 font-bold"><span>합계</span>{total === undefined ? "확인 중" : won.format(total)}</p>
           <button className="shop-button" disabled={busy || (!attempt && (!cart?.items.length || cart.items.some((item) => !item.reservationAvailable)))}
-            onClick={() => void work(createOrder)}>{attempt ? "이전 주문 다시 확인" : "재고 예약하고 주문하기"}</button>
+            onClick={() => void work(createOrder)}>{attempt ? "이전 주문 다시 확인" : "재고 예약 후 결제"}</button>
         </aside>
       </div>}
     </>
@@ -119,14 +123,30 @@ const labels: Record<string, string> = {
   SHIPPED: "출고 완료", CANCEL_PENDING: "취소 처리 중", CANCELLED: "취소 완료",
 };
 
-export function Orders({ orderId, onSelect, onAuthError }: {
-  orderId: string | null; onSelect: (id: string | null) => void; onAuthError: SessionError;
+export function Orders({ orderId, memberId, onAuthError }: {
+  orderId: string | null; memberId: string; onAuthError: SessionError;
 }) {
   const [list, setList] = useState<Page<Order>>();
   const [order, setOrder] = useState<Order>();
   const [message, setMessage] = useState("");
   const [page, setPage] = useState(0);
   const [retry, setRetry] = useState(0);
+  const [busy, setBusy] = useState(false);
+
+  async function cancel() {
+    if (!order || busy) return;
+    const key = "cancel-" + order.orderId;
+    setBusy(true);
+    setMessage("");
+    try {
+      setOrder(await shop<Order>("orders/" + order.orderId + "/cancellations", json("POST", {}, key)));
+    } catch (error) {
+      if (!onAuthError(error)) {
+        setMessage(error instanceof ShopError && error.code === "STATE_CONFLICT"
+          ? "현재 주문 상태에서는 취소할 수 없습니다. 주문 상태를 새로 확인해 주세요." : explain(error));
+      }
+    } finally { setBusy(false); }
+  }
 
   useEffect(() => {
     const request = new AbortController();
@@ -146,15 +166,15 @@ export function Orders({ orderId, onSelect, onAuthError }: {
 
   return (
     <>
-      <h1 className="mb-4 text-[26px] font-bold">{orderId ? "주문 상세" : "내 주문"}</h1>
-      {orderId && <button className="shop-link mb-4 text-sm" onClick={() => onSelect(null)}>주문 목록으로</button>}
+      <h1 className="mb-4 text-[26px] font-bold">{orderId ? "주문 상세" : "내 주문 · 반품"}</h1>
+      {orderId && <Link className="shop-link mb-4 inline-block text-sm" href="/orders">주문 목록으로</Link>}
       {message ? <p className="shop-panel text-sm" role="alert">{message} <button className="shop-link ml-2" onClick={() => setRetry(retry + 1)}>다시 조회</button></p>
         : !(orderId ? order : list) && <p role="status" className="text-sm text-muted">주문을 불러오는 중입니다.</p>}
       {!orderId && list && (
         <section className="shop-panel">
           {list.items.length ? <ul className="divide-y divide-outline">{list.items.map((item) =>
             <li className="flex justify-between gap-3 py-3 text-sm" key={item.orderId}>
-              <button className="shop-link" onClick={() => onSelect(item.orderId)}>주문 #{item.orderId}</button>
+              <Link className="shop-link" href={"/orders/" + item.orderId}>주문 #{item.orderId}</Link>
               <span>{labels[item.status] ?? item.status}</span>
             </li>)}</ul> : <p className="text-sm text-muted">주문 내역이 없습니다.</p>}
           {(list.page > 0 || list.hasNext) && <nav className="mt-3 flex gap-3" aria-label="주문 페이지">
@@ -164,8 +184,10 @@ export function Orders({ orderId, onSelect, onAuthError }: {
         </section>
       )}
       {order && order.orderId === orderId && (
-        <section className="shop-panel max-w-3xl">
-          <h2 className="font-bold">주문 #{order.orderId} · {labels[order.status] ?? order.status}</h2>
+        <div className="grid items-start gap-4 md:grid-cols-[7fr_3fr]">
+          <div className="grid gap-4">
+          <section className="shop-panel">
+          <h2 className="border-b border-outline pb-3 font-bold">주문 #{order.orderId} · {labels[order.status] ?? order.status}</h2>
           {order.status === "PENDING_PAYMENT" && order.reservationExpiresAt && <p className="mt-2 text-sm text-muted">
             예약 만료 예정 {new Date(order.reservationExpiresAt).toLocaleString("ko-KR", { timeZone: "Asia/Seoul" })}
           </p>}
@@ -177,7 +199,22 @@ export function Orders({ orderId, onSelect, onAuthError }: {
           <p className="flex justify-between border-t border-outline pt-3 font-bold"><span>합계</span>
             {won.format(order.items.reduce((sum, line) => sum + BigInt(line.paidAmount), BigInt(0)))}
           </p>
-        </section>
+          </section>
+          {order.status === "SHIPPED" && <ReturnsPanel path={"orders/" + order.orderId + "/returns"} owner={memberId}
+            items={order.items} canRequest={!!order.shippedAt && Date.now() - Date.parse(order.shippedAt) <= 7 * 86400000}
+            onAccessError={onAuthError} />}
+          </div>
+          <aside className="shop-panel grid gap-3 text-sm">
+            <h2 className="border-b border-outline pb-3 font-bold">주문 처리</h2>
+            <p>{labels[order.status] ?? order.status}
+              {order.integrationStatus === "REQUIRES_REVIEW" && " · 운영자 확인 필요"}</p>
+            {order.shippedAt && <p className="text-muted">출고 {new Date(order.shippedAt).toLocaleString("ko-KR", { timeZone: "Asia/Seoul" })}</p>}
+            {order.status === "PENDING_PAYMENT" && <Link className="shop-button flex items-center justify-center" href={"/orders/" + orderId + "/checkout"}>모의 결제 화면</Link>}
+            {["PENDING_PAYMENT", "CONFIRMED"].includes(order.status)
+              && <button className="shop-link" disabled={busy} onClick={() => void cancel()}>주문 취소</button>}
+            <button className="shop-link" disabled={busy} onClick={() => setRetry((value) => value + 1)}>주문 상태 확인</button>
+          </aside>
+        </div>
       )}
     </>
   );

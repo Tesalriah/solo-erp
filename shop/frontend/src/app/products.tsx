@@ -84,6 +84,7 @@ export function Products({ selected, onSelect, onAdd }: {
       ) : (
         <>
           <h1 className="text-[26px] font-bold">상품</h1>
+          <p className="mt-1 text-sm text-muted">판매 중인 상품을 검색하고 색상과 사이즈를 확인합니다.</p>
           <form className="my-4 flex gap-2" onSubmit={(event) => { event.preventDefault(); setSearch({ q: term.trim(), page: 0 }); }}>
             <input className="shop-input w-full max-w-sm" type="search" aria-label="상품 검색" placeholder="상품명 또는 SKU"
               value={term} maxLength={100} onChange={(event) => setTerm(event.target.value)} />

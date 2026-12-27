@@ -1,20 +1,15 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { useRouter } from "next/navigation";
+import { completed, saleLabels as statuses, won as currency, type Sale } from "./sale-types";
 import { pos, PosError, saleCommand, type Session, type Sku, type Stock } from "./pos-api";
 
 type Pick = Sku & { name: string; stock: Stock | null };
 type Line = { skuId: string; name: string; price: string; quantity: number; limit: number };
-type SaleLine = { skuId: string; productName: string; quantity: number; paidAmount: string };
-type Sale = { saleId: string; status: string; integrationStatus: string; items: SaleLine[] };
-type Receipt = { saleId: string; receiptNumber: string; completedAt: string; paidAmount: string; items: SaleLine[] };
 type Attempt = { clientSaleId: string; terminalId: string; items: { skuId: string; quantity: number }[]; saleId?: string };
 
-const currency = new Intl.NumberFormat("ko-KR", { style: "currency", currency: "KRW" });
-const statuses: Record<string, string> = {
-  PENDING_PAYMENT: "결제 대기", PENDING_ERP: "ERP 반영 대기", COMPLETED: "판매 완료",
-  CANCEL_PENDING: "취소 반영 대기", CANCELLED: "판매 취소",
-};
+
 
 function failure(error: unknown, fallback: string) {
   if (!(error instanceof PosError)) return fallback;
@@ -32,7 +27,7 @@ export function SalePanel({ session, selected, onReset, onAccessError }: {
   const storageKey = "pos-sale:" + session.storeId + ":" + session.employeeId;
   const [attempt, setAttempt] = useState<Attempt>();
   const [sale, setSale] = useState<Sale>();
-  const [receipt, setReceipt] = useState<Receipt>();
+  const router = useRouter();
   const [terminal, setTerminal] = useState("");
   const [terminals, setTerminals] = useState<string[]>();
   const [lines, setLines] = useState<Line[]>([]);
@@ -91,8 +86,9 @@ export function SalePanel({ session, selected, onReset, onAccessError }: {
   async function readSale(id: string) {
     const current = await pos<Sale>("sales/" + id);
     setSale(current);
-    if (current.status === "COMPLETED" && current.integrationStatus === "SUCCEEDED") {
-      setReceipt(await pos<Receipt>("sales/" + id + "/receipt"));
+    if (completed(current)) {
+      remember();
+      router.push("/sales/" + id + "/receipt");
     }
   }
 
@@ -152,7 +148,6 @@ export function SalePanel({ session, selected, onReset, onAccessError }: {
   function reset() {
     remember();
     setSale(undefined);
-    setReceipt(undefined);
     setLines([]);
     setMessage("");
     onReset();
@@ -163,8 +158,8 @@ export function SalePanel({ session, selected, onReset, onAccessError }: {
     : lines.reduce((sum, line) => sum + BigInt(line.price) * BigInt(line.quantity), BigInt(0));
 
   return (
-    <aside className="rounded-lg border border-outline bg-white p-4 md:col-start-2 md:row-start-1 md:row-span-2">
-      <h2 className="mb-3 text-sm font-bold">{receipt ? "영수증" : "현재 판매 품목"}</h2>
+    <aside className="rounded-lg border border-outline bg-white p-4 md:col-start-2 md:row-start-1">
+      <h2 className="mb-3 text-sm font-bold">현재 판매 품목</h2>
       {message && <p role="alert" className="mb-3 text-sm text-red-800">{message}</p>}
       {attempt ? (
         <div className="grid gap-3 text-sm">
@@ -176,19 +171,14 @@ export function SalePanel({ session, selected, onReset, onAccessError }: {
               <span>{item.productName} × {item.quantity}</span><span>{currency.format(BigInt(item.paidAmount))}</span>
             </li>
           ))}</ul>
-          {receipt && <div className="rounded-md border border-green-200 bg-green-50 p-3 text-green-950">
-            <p className="font-semibold">{receipt.receiptNumber}</p>
-            <p>{new Date(receipt.completedAt).toLocaleString("ko-KR", { timeZone: "Asia/Seoul" })}</p>
-            <p>결제액 {currency.format(BigInt(receipt.paidAmount))}</p>
-          </div>}
           {!attempt.saleId && <button className="pos-button" disabled={busy} onClick={reserve}>판매 생성 다시 확인</button>}
-          {attempt.saleId && !receipt && <button className="pos-button" disabled={busy} onClick={() =>
+          {attempt.saleId && <button className="pos-button" disabled={busy} onClick={() =>
             void perform(() => readSale(attempt.saleId!), "판매 상태를 확인하지 못했어요.")}>판매 상태 확인</button>}
           {sale?.status === "PENDING_PAYMENT" && <>
             <button className="pos-button" disabled={busy} onClick={() => settle("payments")}>모의 결제</button>
             <button className="cursor-pointer text-brand underline disabled:opacity-50" disabled={busy} onClick={() => settle("cancellations")}>판매 취소</button>
           </>}
-          {(receipt || sale?.status === "CANCELLED") && <button className="pos-button" onClick={reset}>새 판매</button>}
+          {sale?.status === "CANCELLED" && <button className="pos-button" onClick={reset}>새 판매</button>}
         </div>
       ) : (
         <div className="grid gap-3 text-sm">
@@ -198,7 +188,13 @@ export function SalePanel({ session, selected, onReset, onAccessError }: {
               {terminals?.map((code) => <option key={code}>{code}</option>)}
             </select>
           </label>
-          <button className="pos-button" disabled={!ready || !selected?.stock?.reservationAvailable || !selected.stock.availableQuantity || lines.length >= 100} onClick={add}>
+          {selected && <div className="rounded-md bg-brand-soft p-2 text-xs" aria-live="polite">
+            <p className="font-semibold">{selected.name} · {selected.skuId}</p>
+            <p className="mt-1 text-muted">{selected.color} / {selected.size} · 가용 {selected.stock ? selected.stock.availableQuantity + "개" : "미등록"}</p>
+            <button className="mt-1 cursor-pointer text-brand underline" onClick={onReset}>재고 다시 조회</button>
+          </div>}
+          <button className="pos-button" disabled={!ready || !selected?.stock?.reservationAvailable || !selected.stock.availableQuantity
+            || (lines.length >= 100 && !lines.some((line) => line.skuId === selected.skuId))} onClick={add}>
             선택 SKU 추가
           </button>
           {lines.length === 0 && <p className="text-muted">검색 결과에서 SKU를 선택해 추가하세요.</p>}
