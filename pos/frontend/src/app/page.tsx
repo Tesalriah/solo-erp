@@ -147,7 +147,7 @@ export default function Home() {
           </button>
         </SignInPanel>
       )}
-      {access === "store" && session && <Catalog location={session.locationId} onAccessError={handleCatalogError} />}
+      {access === "store" && session && <Catalog session={session} onAccessError={handleCatalogError} />}
     </>
   );
 }

@@ -1,7 +1,8 @@
 "use client";
 
 import { useEffect, useState, type FormEvent } from "react";
-import { pos, PosError, stockFor, type ProductPage, type Sku, type Stock } from "./pos-api";
+import { pos, PosError, stockFor, type ProductPage, type Session, type Sku, type Stock } from "./pos-api";
+import { SalePanel } from "./sale-panel";
 
 type Filter = "q" | "barcode";
 type Search = { filter: Filter; term: string; page: number };
@@ -9,7 +10,8 @@ type Row = Sku & { name: string; stock: Stock | null };
 const won = new Intl.NumberFormat("ko-KR", { style: "currency", currency: "KRW" });
 const quantity = new Intl.NumberFormat("ko-KR");
 
-export function Catalog({ location, onAccessError }: { location: string; onAccessError: (error: unknown) => void }) {
+export function Catalog({ session, onAccessError }: { session: Session; onAccessError: (error: unknown) => void }) {
+  const location = session.locationId;
   const [filter, setFilter] = useState<Filter>("q");
   const [term, setTerm] = useState("");
   const [search, setSearch] = useState<Search>({ filter: "q", term: "", page: 0 });
@@ -123,7 +125,7 @@ export function Catalog({ location, onAccessError }: { location: string; onAcces
             </>
           )}
         </section>
-        <aside className="rounded-lg border border-outline bg-white p-4">
+        <aside className="rounded-lg border border-outline bg-white p-4 md:col-start-1 md:row-start-2">
           <h2 className="mb-3 text-sm font-bold">선택한 SKU</h2>
           {selected ? (
             <div aria-live="polite">
@@ -139,6 +141,7 @@ export function Catalog({ location, onAccessError }: { location: string; onAcces
             </div>
           ) : <p className="text-sm text-muted">검색 결과에서 상품을 선택하세요.</p>}
         </aside>
+        <SalePanel session={session} selected={selected} onAccessError={onAccessError} onReset={() => setSearch({ ...search })} />
       </div>
     </main>
   );

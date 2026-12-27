@@ -33,6 +33,15 @@ export async function changeSession<T>(method: "POST" | "DELETE", credentials?: 
   });
 }
 
+export async function saleCommand<T>(path: string, id: string, body: object) {
+  const { token } = await pos<{ token: string }>("auth/csrf");
+  return pos<T>(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-CSRF-Token": token, "Idempotency-Key": id },
+    body: JSON.stringify(body),
+  });
+}
+
 export async function stockFor(skuId: string, signal: AbortSignal) {
   try {
     return await pos<Stock>("inventories/" + encodeURIComponent(skuId), { signal });

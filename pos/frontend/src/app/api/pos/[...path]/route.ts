@@ -2,7 +2,10 @@ import type { NextRequest } from "next/server";
 
 type Context = { params: Promise<{ path: string[] }> };
 
-const routes = new Set(["GET auth/csrf", "GET auth/session", "POST auth/sessions", "DELETE auth/session", "GET products"]);
+const routes = new Set([
+  "GET auth/csrf", "GET auth/session", "POST auth/sessions", "DELETE auth/session",
+  "GET products", "GET sales/terminals", "GET sales", "POST sales",
+]);
 
 // 기술용 서비스 토큰은 POS 서버가 관리한다. 브라우저에는 직원 세션과 허용된 업무 경로만 연결한다.
 async function forward(request: NextRequest, context: Context) {
@@ -12,14 +15,17 @@ async function forward(request: NextRequest, context: Context) {
   const stockLookup = request.method === "GET" && collection === "inventories"
     && parts.length === 2 && /^[A-Za-z0-9_-]{1,64}$/.test(sku);
   const reply = new Headers({ "Cache-Control": "no-store" });
-  if (!routes.has(request.method + " " + path) && !stockLookup) {
+  const salePath = collection === "sales" && /^[1-9][0-9]{0,18}$/.test(sku ?? "")
+    && ((request.method === "GET" && (parts.length === 2 || (parts.length === 3 && parts[2] === "receipt")))
+      || (request.method === "POST" && parts.length === 3 && ["payments", "cancellations"].includes(parts[2])));
+  if (!routes.has(request.method + " " + path) && !stockLookup && !salePath) {
     return new Response(null, { status: 404, headers: reply });
   }
 
   const headers = new Headers();
   const session = request.cookies.get("SOLOERP_POS_SESSION")?.value;
   if (session) headers.set("Cookie", "SOLOERP_POS_SESSION=" + session);
-  for (const name of ["Content-Type", "X-CSRF-Token"]) {
+  for (const name of ["Content-Type", "X-CSRF-Token", "Idempotency-Key"]) {
     const value = request.headers.get(name);
     if (value) headers.set(name, value);
   }
@@ -31,6 +37,10 @@ async function forward(request: NextRequest, context: Context) {
         const value = request.nextUrl.searchParams.get(name);
         if (value !== null) url.searchParams.set(name, value);
       }
+    }
+    if (path === "sales" && request.method === "GET") {
+      const clientSaleId = request.nextUrl.searchParams.get("clientSaleId");
+      if (clientSaleId) url.searchParams.set("clientSaleId", clientSaleId);
     }
     const response = await fetch(url, {
       method: request.method,
