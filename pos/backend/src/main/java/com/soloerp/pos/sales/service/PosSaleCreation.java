@@ -49,6 +49,10 @@ public class PosSaleCreation {
         this.json = json;
     }
 
+    public List<String> activeTerminals(StoreScope store) {
+        return commands.activeTerminalCodes(store.storeId());
+    }
+
     public PosSale create(StoreScope store, String key, PosSaleCreate request) {
         String hash = hash(request);
         var command = existing(store, key, request, hash).orElseGet(() -> start(store, key, request, hash));

@@ -1,5 +1,7 @@
 package com.soloerp.pos.sales.controller;
 
+import java.util.List;
+
 import com.soloerp.pos.auth.security.PosPrincipal;
 import com.soloerp.pos.sales.dto.PosSale;
 import com.soloerp.pos.sales.dto.PosSaleCreate;
@@ -36,6 +38,12 @@ public class PosSalesController {
         this.cancellation = cancellation;
         this.creation = creation;
         this.sales = sales;
+    }
+
+    // 판매 생성에서 선택할 수 있는 현재 매장의 활성 단말 코드다.
+    @GetMapping("/terminals")
+    List<String> terminals(@AuthenticationPrincipal PosPrincipal staff) {
+        return creation.activeTerminals(staff.scope());
     }
 
     // POS 매장의 판매를 저장하고 ERP 예약이 확인된 건만 결제 대기 응답으로 반환한다.

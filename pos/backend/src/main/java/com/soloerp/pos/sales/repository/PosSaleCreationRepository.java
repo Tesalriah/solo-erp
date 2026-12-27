@@ -41,6 +41,11 @@ public class PosSaleCreationRepository {
                 .param("clientSaleId", clientSaleId).query(PosSaleCreationRepository::command).optional();
     }
 
+    public List<String> activeTerminalCodes(long storeId) {
+        return jdbc.sql("SELECT code FROM terminal WHERE store_id = :storeId AND active = TRUE ORDER BY code")
+                .param("storeId", storeId).query(String.class).list();
+    }
+
     public long terminal(long storeId, String terminalCode) {
         return jdbc.sql("SELECT id FROM terminal WHERE store_id = :storeId AND code = :code AND active = TRUE")
                 .param("storeId", storeId).param("code", terminalCode).query(Long.class).optional()

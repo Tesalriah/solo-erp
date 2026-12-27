@@ -1,0 +1,184 @@
+"use client";
+
+import { useEffect, useState, type FormEvent } from "react";
+import { explain, json, shop, ShopError, won, type Cart, type Order, type Page } from "./shop-api";
+
+type SessionError = (error: unknown) => boolean;
+
+function Quantity({ sku, initial, disabled, onSave }: {
+  sku: string; initial: number; disabled: boolean; onSave: (value: number) => Promise<void>;
+}) {
+  const [quantity, setQuantity] = useState(initial);
+  function save(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    void onSave(quantity);
+  }
+  return (
+    <form className="flex flex-wrap items-center gap-2" onSubmit={save}>
+      <input className="shop-input w-[5.5rem]" aria-label={sku + " 장바구니 수량"} type="number" min={1} max={2147483647}
+        value={quantity} onChange={(event) => setQuantity(event.target.valueAsNumber || 1)} required disabled={disabled} />
+      <button className="shop-link" disabled={disabled || quantity === initial}>수정</button>
+    </form>
+  );
+}
+
+export function CartView({ memberId, onOrder, onAuthError }: {
+  memberId: string; onOrder: (id: string) => void; onAuthError: SessionError;
+}) {
+  const key = "shop-order-attempt:" + memberId;
+  const [cart, setCart] = useState<Cart>();
+  const [attempt, setAttempt] = useState("");
+  const [message, setMessage] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [retry, setRetry] = useState(0);
+
+  useEffect(() => {
+    const request = new AbortController();
+    setAttempt(sessionStorage.getItem(key) ?? "");
+    void shop<Cart>("cart", { signal: request.signal }).then((result) => {
+      if (!request.signal.aborted) { setCart(result); setMessage(""); }
+    }).catch((error) => {
+      if (!request.signal.aborted && !onAuthError(error)) setMessage(explain(error));
+    });
+    return () => request.abort();
+  }, [key, onAuthError, retry]);
+
+  async function work(action: () => Promise<void>) {
+    if (busy) return;
+    setBusy(true);
+    setMessage("");
+    try { await action(); }
+    catch (error) { if (!onAuthError(error)) setMessage(explain(error)); }
+    finally { setBusy(false); }
+  }
+
+  async function createOrder() {
+    const id = attempt || crypto.randomUUID();
+    // 예약 응답 유실이나 화면 새로고침 후에도 회원별 첫 주문 식별자를 그대로 쓴다.
+    sessionStorage.setItem(key, id);
+    setAttempt(id);
+    try {
+      const existing = attempt ? (await shop<Page<Order>>("orders?clientOrderId=" + encodeURIComponent(id))).items[0] : undefined;
+      const order = existing ?? await shop<Order>("orders", json("POST", { clientOrderId: id }, id));
+      sessionStorage.removeItem(key);
+      setAttempt("");
+      onOrder(order.orderId);
+    } catch (error) {
+      if (error instanceof ShopError && ["INSUFFICIENT_STOCK", "RESERVATION_ON_HOLD", "RESERVATION_REJECTED", "STATE_CONFLICT", "VALIDATION_FAILED"].includes(error.code ?? "")) {
+        sessionStorage.removeItem(key);
+        setAttempt("");
+      }
+      throw error;
+    }
+  }
+
+  const total = cart?.items.reduce((sum, line) => sum + BigInt(line.unitPrice) * BigInt(line.quantity), BigInt(0));
+  return (
+    <>
+      <h1 className="text-[26px] font-bold">장바구니</h1>
+      <p className="mb-4 mt-1 text-sm text-muted">주문을 만들면 중앙 물류센터에 상품을 예약합니다.</p>
+      {message && <p className="mb-4 text-sm text-red-800" role="alert">{message}</p>}
+      {!cart && <p className="mb-4 text-sm text-muted" role="status">{message ? "장바구니를 불러오지 못했습니다." : "장바구니를 불러오는 중입니다."}
+        {message && <button className="shop-link ml-3" onClick={() => setRetry(retry + 1)}>다시 조회</button>}
+      </p>}
+      {(cart || attempt) && <div className="grid items-start gap-4 md:grid-cols-[7fr_3fr]">
+        <section className="shop-panel">
+          <h2 className="mb-3 text-sm font-bold">주문 품목</h2>
+          {cart?.items.length === 0 && <p className="text-sm text-muted">장바구니가 비어 있습니다.</p>}
+          <ul className="divide-y divide-outline">
+            {cart?.items.map((item) => <li key={item.skuId} className="grid gap-3 py-3 text-sm sm:grid-cols-[1fr_auto_auto] sm:items-center">
+              <div><p className="font-semibold">{item.productName} · {item.skuId}</p>
+                <p className={item.reservationAvailable ? "text-muted" : "text-red-800"}>
+                  {won.format(BigInt(item.unitPrice))} / 개{!item.reservationAvailable && " · 현재 예약 불가"}
+                </p>
+              </div>
+              <Quantity key={item.quantity} sku={item.skuId} initial={item.quantity} disabled={busy || !!attempt}
+                onSave={(quantity) => work(async () => {
+                  setCart(await shop<Cart>("cart/items/" + encodeURIComponent(item.skuId), json("PUT", { quantity })));
+                })} />
+              <button className="shop-link w-fit" disabled={busy || !!attempt} onClick={() => void work(async () => {
+                await shop<void>("cart/items/" + encodeURIComponent(item.skuId), { method: "DELETE" });
+                setCart(await shop<Cart>("cart"));
+              })} aria-label={item.skuId + " 삭제"}>삭제</button>
+            </li>)}
+          </ul>
+        </section>
+        <aside className="shop-panel grid gap-3">
+          <h2 className="text-sm font-bold">주문 요약</h2>
+          <p className="flex justify-between border-t border-outline pt-3 font-bold"><span>합계</span>{total === undefined ? "확인 중" : won.format(total)}</p>
+          <button className="shop-button" disabled={busy || (!attempt && (!cart?.items.length || cart.items.some((item) => !item.reservationAvailable)))}
+            onClick={() => void work(createOrder)}>{attempt ? "이전 주문 다시 확인" : "재고 예약하고 주문하기"}</button>
+        </aside>
+      </div>}
+    </>
+  );
+}
+
+const labels: Record<string, string> = {
+  PENDING_PAYMENT: "결제 대기", PENDING_ERP: "ERP 반영 대기", PAID: "결제 완료", CONFIRMED: "주문 확정",
+  SHIPPED: "출고 완료", CANCEL_PENDING: "취소 처리 중", CANCELLED: "취소 완료",
+};
+
+export function Orders({ orderId, onSelect, onAuthError }: {
+  orderId: string | null; onSelect: (id: string | null) => void; onAuthError: SessionError;
+}) {
+  const [list, setList] = useState<Page<Order>>();
+  const [order, setOrder] = useState<Order>();
+  const [message, setMessage] = useState("");
+  const [page, setPage] = useState(0);
+  const [retry, setRetry] = useState(0);
+
+  useEffect(() => {
+    const request = new AbortController();
+    setMessage("");
+    setList(undefined);
+    setOrder(undefined);
+    const load = orderId ? shop<Order>("orders/" + orderId, { signal: request.signal }).then((data) => {
+      if (!request.signal.aborted) setOrder(data);
+    }) : shop<Page<Order>>("orders?page=" + page + "&size=12", { signal: request.signal }).then((data) => {
+      if (!request.signal.aborted) setList(data);
+    });
+    void load.catch((error) => {
+      if (!request.signal.aborted && !onAuthError(error)) setMessage(explain(error));
+    });
+    return () => request.abort();
+  }, [orderId, page, retry, onAuthError]);
+
+  return (
+    <>
+      <h1 className="mb-4 text-[26px] font-bold">{orderId ? "주문 상세" : "내 주문"}</h1>
+      {orderId && <button className="shop-link mb-4 text-sm" onClick={() => onSelect(null)}>주문 목록으로</button>}
+      {message ? <p className="shop-panel text-sm" role="alert">{message} <button className="shop-link ml-2" onClick={() => setRetry(retry + 1)}>다시 조회</button></p>
+        : !(orderId ? order : list) && <p role="status" className="text-sm text-muted">주문을 불러오는 중입니다.</p>}
+      {!orderId && list && (
+        <section className="shop-panel">
+          {list.items.length ? <ul className="divide-y divide-outline">{list.items.map((item) =>
+            <li className="flex justify-between gap-3 py-3 text-sm" key={item.orderId}>
+              <button className="shop-link" onClick={() => onSelect(item.orderId)}>주문 #{item.orderId}</button>
+              <span>{labels[item.status] ?? item.status}</span>
+            </li>)}</ul> : <p className="text-sm text-muted">주문 내역이 없습니다.</p>}
+          {(list.page > 0 || list.hasNext) && <nav className="mt-3 flex gap-3" aria-label="주문 페이지">
+            <button className="shop-button" disabled={!list.page} onClick={() => setPage(list.page - 1)}>이전</button>
+            <button className="shop-button" disabled={!list.hasNext} onClick={() => setPage(list.page + 1)}>다음</button>
+          </nav>}
+        </section>
+      )}
+      {order && order.orderId === orderId && (
+        <section className="shop-panel max-w-3xl">
+          <h2 className="font-bold">주문 #{order.orderId} · {labels[order.status] ?? order.status}</h2>
+          {order.status === "PENDING_PAYMENT" && order.reservationExpiresAt && <p className="mt-2 text-sm text-muted">
+            예약 만료 예정 {new Date(order.reservationExpiresAt).toLocaleString("ko-KR", { timeZone: "Asia/Seoul" })}
+          </p>}
+          <ul className="mt-3 divide-y divide-outline">{order.items.map((line) =>
+            <li className="flex justify-between gap-3 py-3 text-sm" key={line.externalItemId}>
+              <span>{line.productName} · {line.skuId} × {line.quantity}</span>
+              <span>{won.format(BigInt(line.paidAmount))}</span>
+            </li>)}</ul>
+          <p className="flex justify-between border-t border-outline pt-3 font-bold"><span>합계</span>
+            {won.format(order.items.reduce((sum, line) => sum + BigInt(line.paidAmount), BigInt(0)))}
+          </p>
+        </section>
+      )}
+    </>
+  );
+}

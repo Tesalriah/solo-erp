@@ -127,6 +127,9 @@ services:
   shop-frontend:
     build:
       context: ./shop/frontend
+    environment:
+      SHOP_BACKEND_URL: http://shop-backend:8080
+      SHOP_COOKIE_SECURE: ${SHOP_COOKIE_SECURE:-false}
     ports:
       - "127.0.0.1:3002:3000"
     depends_on:
