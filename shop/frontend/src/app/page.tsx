@@ -1,26 +1,174 @@
-const areas = [
-  { title: "상품", description: "상품 목록과 옵션" },
-  { title: "장바구니", description: "구매할 상품과 수량" },
-  { title: "주문", description: "내 주문과 반품 상태" },
-];
+"use client";
+
+import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { CartView, Orders } from "./cart-orders";
+import { Products } from "./products";
+import { explain, json, shop, ShopError, type Cart, type Member } from "./shop-api";
+
+type Screen = "products" | "account" | "cart" | "orders";
+
+function Account({ onSignedIn }: { onSignedIn: (member: Member) => void }) {
+  const [register, setRegister] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState("");
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (busy) return;
+    const values = new FormData(event.currentTarget);
+    const credentials = { email: String(values.get("email") ?? "").trim(), password: String(values.get("password") ?? "") };
+    const payload = register ? { ...credentials, displayName: String(values.get("displayName") ?? "").trim() } : credentials;
+    setBusy(true);
+    setMessage("");
+    try {
+      onSignedIn(await shop<Member>(register ? "members" : "auth/sessions", json("POST", payload)));
+    } catch (error) {
+      setMessage(explain(error));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="mx-auto max-w-lg">
+      <h1 className="mb-4 text-[26px] font-bold">{register ? "회원 가입" : "회원 로그인"}</h1>
+      <form className="shop-panel grid gap-3" onSubmit={submit}>
+        {message && <p className="text-sm text-red-800" role="alert">{message}</p>}
+        {register && <label className="grid gap-1 text-sm">이름
+          <input className="shop-input" name="displayName" autoComplete="name" maxLength={160} required />
+        </label>}
+        <label className="grid gap-1 text-sm">이메일
+          <input className="shop-input" type="email" name="email" autoComplete="email" maxLength={254} required />
+        </label>
+        <label className="grid gap-1 text-sm">비밀번호
+          <input className="shop-input" type="password" name="password" maxLength={128} minLength={register ? 12 : undefined}
+            autoComplete={register ? "new-password" : "current-password"} required />
+        </label>
+        {register && <p className="text-xs text-muted">비밀번호를 12자 이상 입력하세요.</p>}
+        <button className="shop-button" disabled={busy}>{register ? "가입하기" : "로그인"}</button>
+        <button className="shop-link text-sm" type="button" disabled={busy} onClick={() => { setRegister(!register); setMessage(""); }}>
+          {register ? "로그인으로 돌아가기" : "회원 가입"}
+        </button>
+      </form>
+    </div>
+  );
+}
 
 export default function Home() {
+  const [screen, setScreen] = useState<Screen>("products");
+  const [resume, setResume] = useState<Screen>("products");
+  const [member, setMember] = useState<Member | null>(null);
+  const [checked, setChecked] = useState(false);
+  const [productId, setProductId] = useState<string | null>(null);
+  const [orderId, setOrderId] = useState<string | null>(null);
+  const [notice, setNotice] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    const request = new AbortController();
+    void shop<Member>("auth/session", { signal: request.signal }).then((current) => {
+      if (!request.signal.aborted) setMember(current);
+    }).catch(() => {
+      if (!request.signal.aborted) setMember(null);
+    }).finally(() => {
+      if (!request.signal.aborted) setChecked(true);
+    });
+    return () => request.abort();
+  }, []);
+
+  const onAuthError = useCallback((error: unknown) => {
+    if (!(error instanceof ShopError) || error.status !== 401) return false;
+    setMember(null);
+    setNotice("로그인이 만료됐습니다. 다시 로그인해 주세요.");
+    return true;
+  }, []);
+
+  function go(target: Screen) {
+    setNotice("");
+    if (target === "products") setProductId(null);
+    if (target === "orders") setOrderId(null);
+    if (target === "account") setResume("products");
+    setScreen(target);
+  }
+
+  async function add(sku: string, quantity: number) {
+    setNotice("");
+    if (!member) {
+      setResume("products");
+      setNotice("장바구니를 사용하려면 로그인해 주세요.");
+      setScreen("account");
+      return false;
+    }
+    if (sessionStorage.getItem("shop-order-attempt:" + member.memberId)) {
+      setNotice("이전 주문 결과를 확인한 다음 장바구니를 변경할 수 있습니다.");
+      setScreen("cart");
+      return false;
+    }
+    try {
+      const cart = await shop<Cart>("cart");
+      const count = (cart.items.find((item) => item.skuId === sku)?.quantity ?? 0) + quantity;
+      if (count > 2147483647) {
+        setNotice("장바구니에 담을 수 있는 수량을 초과했습니다.");
+        return false;
+      }
+      await shop<Cart>("cart/items/" + encodeURIComponent(sku), json("PUT", { quantity: count }));
+      setScreen("cart");
+      return true;
+    } catch (error) {
+      if (onAuthError(error)) {
+        setResume("products");
+        setScreen("account");
+      } else setNotice(explain(error));
+      return false;
+    }
+  }
+
+  async function logout() {
+    setBusy(true);
+    try {
+      await shop<void>("auth/session", { method: "DELETE" });
+      setMember(null);
+      setOrderId(null);
+      go("products");
+    } catch (error) {
+      if (!onAuthError(error)) setNotice(explain(error));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const protectedScreen = screen === "cart" || screen === "orders";
+  const account = screen === "account" || (checked && protectedScreen && !member);
+
   return (
-    <main className="mx-auto max-w-4xl px-6 py-[clamp(2rem,9vw,6rem)] leading-normal">
-      <p className="mb-4 w-fit rounded-md bg-brand-soft px-2.5 py-1 font-bold text-brand">온라인 스토어</p>
-      <h1 className="text-[clamp(2.4rem,8vw,4rem)] font-bold tracking-[-0.06em]">니즈패션</h1>
-      <p className="mt-3 mb-12 text-muted">온라인 스토어의 상품, 장바구니와 주문을 관리합니다.</p>
-      <section aria-label="업무 범위">
-        <h2 className="mb-4 text-lg font-bold">업무 범위</h2>
-        <ul className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,12rem),1fr))] gap-3.5">
-          {areas.map(({ title, description }) => (
-            <li key={title} className="min-h-30 rounded-lg border border-outline bg-white p-4">
-              <h3 className="font-bold text-brand">{title}</h3>
-              <p className="mt-2 text-muted">{description}</p>
-            </li>
-          ))}
-        </ul>
-      </section>
-    </main>
+    <>
+      <header className="min-h-[62px] border-b border-outline bg-white">
+        <div className="flex min-h-[62px] flex-wrap items-center justify-between gap-3 px-6 py-3 text-sm">
+          <button className="cursor-pointer text-lg font-bold" onClick={() => go("products")}>니즈패션</button>
+          <nav aria-label="쇼핑몰" className="flex flex-wrap gap-x-4 gap-y-2 font-semibold text-muted">
+            {([["products", "상품"], ["cart", "장바구니"], ["orders", "내 주문"]] as const).map(([item, title]) =>
+              <button key={item} className={screen === item ? "shop-link" : "cursor-pointer hover:text-brand"}
+                aria-current={screen === item ? "page" : undefined} onClick={() => go(item)}>{title}</button>)}
+            {!member && <button className={screen === "account" ? "shop-link" : "cursor-pointer hover:text-brand"} onClick={() => go("account")}>로그인</button>}
+          </nav>
+          {member ? <div className="flex flex-wrap items-center gap-2"><span>{member.displayName}</span>
+            <button className="shop-link" onClick={logout} disabled={busy}>로그아웃</button>
+          </div> : <span className="text-muted">온라인 스토어</span>}
+        </div>
+      </header>
+      <main className="mx-auto max-w-[1140px] px-6 py-7">
+        {notice && <p role="status" className="mb-4 rounded-md bg-brand-soft p-3 text-sm">{notice}</p>}
+        {screen === "products" && <Products selected={productId} onSelect={setProductId} onAdd={add} />}
+        {protectedScreen && !checked && <p role="status" className="text-sm text-muted">로그인 상태를 확인하고 있습니다.</p>}
+        {account && <Account onSignedIn={(current) => {
+          setMember(current);
+          setNotice("");
+          setScreen(screen === "account" ? resume : screen);
+        }} />}
+        {member && screen === "cart" && <CartView memberId={member.memberId} onAuthError={onAuthError}
+          onOrder={(id) => { setOrderId(id); setScreen("orders"); }} />}
+        {member && screen === "orders" && <Orders orderId={orderId} onSelect={setOrderId} onAuthError={onAuthError} />}
+      </main>
+    </>
   );
 }

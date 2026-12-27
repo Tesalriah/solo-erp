@@ -1,11 +1,26 @@
 @import "tailwindcss";
 
 @theme {
-  --color-canvas: #f8f9fb;
-  --color-ink: #172634;
-  --color-muted: #445363;
-  --color-brand: #7c4334;
-  --color-brand-soft: #f3e7df;
-  --color-outline: #d7dfe8;
+  --color-canvas: #f8f8f8;
+  --color-ink: #17243a;
+  --color-muted: #526079;
+  --color-brand: #274ca2;
+  --color-brand-soft: #eef2fa;
+  --color-outline: #d8e0eb;
   --font-sans: system-ui, "Malgun Gothic", sans-serif;
+}
+
+@layer components {
+  .shop-input {
+    @apply min-h-9 min-w-0 rounded-md border border-outline bg-white px-3 text-sm outline-offset-2 focus-visible:outline-2 focus-visible:outline-brand;
+  }
+  .shop-button {
+    @apply min-h-9 cursor-pointer rounded-md bg-brand px-4 text-sm font-semibold text-white hover:bg-[#20354f] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand disabled:cursor-default disabled:opacity-50;
+  }
+  .shop-link {
+    @apply cursor-pointer text-brand underline underline-offset-4 disabled:cursor-default disabled:opacity-50;
+  }
+  .shop-panel {
+    @apply rounded-lg border border-outline bg-white p-4;
+  }
 }
