@@ -13,6 +13,15 @@ export class PosError extends Error {
   }
 }
 
+export function posConnectionMessage(error: unknown): string | undefined {
+  if (error instanceof PosError && error.code === "ERP_UNAVAILABLE") {
+    return "ERP에 연결할 수 없어 매장 업무를 보류했어요. 연결이 복구되면 같은 거래를 다시 확인해 주세요.";
+  }
+  if (error instanceof PosError && error.code === "POS_UNAVAILABLE") {
+    return "POS 서버 응답을 확인하지 못했어요. 연결이 복구되면 같은 거래를 다시 확인해 주세요.";
+  }
+}
+
 export async function pos<T>(path: string, options?: RequestInit): Promise<T> {
   const response = await fetch("/api/pos/" + path, { cache: "no-store", ...options });
   if (!response.ok) {

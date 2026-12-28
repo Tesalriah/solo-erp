@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useState, type FormEvent } from "react";
-import { pos, PosError, saleCommand, type Session } from "./pos-api";
+import { pos, PosError, posConnectionMessage, saleCommand, type Session } from "./pos-api";
 import { ReturnsPanel } from "./returns-panel";
 import { completed, dateTime, saleLabels, won, type Page, type Receipt, type Sale, type SaleLine } from "./sale-types";
 
@@ -24,7 +24,7 @@ function usePosResource<T>(path: string, onAccessError: AccessError) {
       if (request.signal.aborted) return;
       if (cause instanceof PosError && [401, 403].includes(cause.status)) onAccessError(cause);
       setError(cause instanceof PosError && cause.status === 404
-        ? "현재 매장에서 조회할 수 없는 거래입니다." : "거래를 불러오지 못했습니다.");
+        ? "현재 매장에서 조회할 수 없는 거래입니다." : posConnectionMessage(cause) ?? "거래를 불러오지 못했습니다.");
     });
     return () => request.abort();
   }, [path, onAccessError, version]);
@@ -129,8 +129,9 @@ export function SaleDetails({ saleId, session, onAccessError }: { saleId: string
       else refresh();
     } catch (cause) {
       if (cause instanceof PosError && [401, 403].includes(cause.status)) onAccessError(cause);
-      setNotice("거래 결과를 확인하지 못했습니다. 상태를 조회한 뒤 다시 시도해 주세요.");
-      refresh();
+      const connection = posConnectionMessage(cause);
+      setNotice(connection ?? "거래 결과를 확인하지 못했습니다. 상태를 조회한 뒤 다시 시도해 주세요.");
+      if (!connection) refresh();
     } finally { setBusy(false); }
   }
 
