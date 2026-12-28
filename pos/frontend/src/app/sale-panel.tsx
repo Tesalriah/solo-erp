@@ -3,7 +3,7 @@
 import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { completed, saleLabels as statuses, won as currency, type Sale } from "./sale-types";
-import { pos, PosError, saleCommand, type Session, type Sku, type Stock } from "./pos-api";
+import { pos, PosError, posConnectionMessage, saleCommand, type Session, type Sku, type Stock } from "./pos-api";
 
 type Pick = Sku & { name: string; stock: Stock | null };
 type Line = { skuId: string; name: string; price: string; quantity: number; limit: number };
@@ -100,7 +100,7 @@ export function SalePanel({ session, selected, onReset, onAccessError }: {
       await work();
     } catch (error) {
       if (error instanceof PosError && [401, 403].includes(error.status)) onAccessError(error);
-      else setMessage(failure(error, fallback));
+      else setMessage(posConnectionMessage(error) ?? failure(error, fallback));
     } finally {
       setBusy(false);
     }
@@ -137,8 +137,8 @@ export function SalePanel({ session, selected, onReset, onAccessError }: {
       try {
         await saleCommand("sales/" + saleId + "/" + action, key, action === "payments" ? { clientPaymentId: key } : {});
       } catch (error) {
-        // 작업 상태가 먼저 바뀐 경우 새 거래를 만들지 않고 같은 판매의 현재 상태를 읽는다.
-        await readSale(saleId);
+        // 연결이 끊긴 동안 같은 서버에 상태 조회를 더 보내지 않는다. 복구 뒤 같은 거래와 키를 사용한다.
+        if (!posConnectionMessage(error)) await readSale(saleId);
         throw error;
       }
       await readSale(saleId);
